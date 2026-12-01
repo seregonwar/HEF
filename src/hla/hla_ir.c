@@ -293,8 +293,8 @@ hef_status_t hef_hla_deserialize_code(const uint8_t *buf, size_t len,
         return HEF_ERR_FORMAT;
     }
     if (major != HEF_HLA_VERSION_MAJOR || minor > HEF_HLA_VERSION_MINOR) {
-        hef_err_set(err, HEF_ERR_UNSUPPORTED, "unsupported HLA version %u.%u", major, minor);
-        return HEF_ERR_UNSUPPORTED;
+        hef_err_set(err, HEF_ERR_UNSUP, "unsupported HLA version %u.%u", major, minor);
+        return HEF_ERR_UNSUP;
     }
 
     uint32_t func_count   = hef_read_u32_le(buf + 8U);
