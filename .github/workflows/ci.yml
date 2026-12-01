@@ -1,0 +1,314 @@
+name: HEF CI
+
+on:
+  push:
+    branches: [ "**" ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  FILC_VERSION: "0.687"
+
+jobs:
+  filc-linux:
+    name: Fil-C v0.687 (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Cache Fil-C ${{ env.FILC_VERSION }} (${{ matrix.arch }})
+        id: cache-filc
+        uses: actions/cache@v4
+        with:
+          path: ~/filc-toolchain
+          key: filc-${{ env.FILC_VERSION }}-linux-${{ matrix.arch }}-v1
+
+      - name: Install Fil-C ${{ env.FILC_VERSION }} (${{ matrix.arch }})
+        if: steps.cache-filc.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          mkdir -p ~/filc-toolchain
+          TARBALL="filc-${FILC_VERSION}-linux-${{ matrix.arch }}.tar.xz"
+          URL="https://github.com/pizlonator/fil-c/releases/download/v${FILC_VERSION}/${TARBALL}"
+          curl -fSL "$URL" -o "/tmp/${TARBALL}"
+          tar -xJf "/tmp/${TARBALL}" -C ~/filc-toolchain
+          rm -f "/tmp/${TARBALL}"
+          cd ~/filc-toolchain/filc-${FILC_VERSION}-linux-${{ matrix.arch }}
+          ./setup.sh
+
+      - name: Configure & Build HEF with Fil-C + SaRCAsm
+        run: |
+          set -euo pipefail
+          FILC_CC="$HOME/filc-toolchain/filc-${FILC_VERSION}-linux-${{ matrix.arch }}/build/bin/clang"
+          "$FILC_CC" --version
+          cmake -S . -B build-filc \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_COMPILER="$FILC_CC" \
+            -DCMAKE_ASM_COMPILER="$FILC_CC" \
+            -DHEF_ASM=ON \
+            -DHEF_TESTS=ON
+          cmake --build build-filc -j "$(nproc)"
+
+      - name: Verify Fil-C runtime linkage, SaRCAsm & doctor output
+        run: |
+          set -euo pipefail
+          ./build-filc/hef version
+          ./build-filc/hef version | grep -q "fil-c"
+          ./build-filc/hef version | grep -q "asm=sarcasm"
+          ldd ./build-filc/hef | tee /dev/stderr | grep -qi "libpizlo"
+          ./build-filc/hef doctor --json > /dev/null
+
+      - name: Run full unit, differential, W^X & E2E tests (Fil-C)
+        run: |
+          set -euo pipefail
+          ctest --test-dir build-filc --output-on-failure
+
+      - name: Run test suite with FUGC_VERIFY=1 (Fil-C GC verification)
+        env:
+          FUGC_VERIFY: "1"
+        run: |
+          set -euo pipefail
+          ./build-filc/hef_tests
+
+      - name: Compile examples, verify byte-exact parity vs native GCC & check warm CAS
+        run: |
+          set -euo pipefail
+          mkdir -p artifacts-out
+          CACHE_DIR="$PWD/artifacts-out/hef-cache"
+
+          ./build-filc/hef compile examples/fib_checksum.c -o artifacts-out/fib_checksum.hef
+          ./build-filc/hef compile examples/simd_dot.c -o artifacts-out/simd_dot.hef
+          ./build-filc/hef compile examples/classic_superset.hla -o artifacts-out/classic_superset.hef
+          ./build-filc/hef wrap artifacts-out/fib_checksum.hef -o artifacts-out/fib_checksum.self
+
+          ./build-filc/hef verify artifacts-out/fib_checksum.hef
+          ./build-filc/hef verify artifacts-out/simd_dot.hef
+          ./build-filc/hef verify artifacts-out/classic_superset.hef
+          ./build-filc/hef verify artifacts-out/fib_checksum.self
+          ./build-filc/hef inspect --json artifacts-out/fib_checksum.hef > artifacts-out/fib_inspect.json
+          ./build-filc/hef inspect artifacts-out/simd_dot.hef
+
+          # Native GCC -O2 reference builds (dual-compilable C SDK)
+          gcc -O2 -Iinclude examples/fib_checksum.c -o artifacts-out/fib_native
+          gcc -O2 -Iinclude examples/simd_dot.c -o artifacts-out/simd_native
+          ./artifacts-out/fib_native  > artifacts-out/fib_native.out
+          ./artifacts-out/simd_native > artifacts-out/simd_native.out
+
+          # Cold translation -> Warm cache hit verification
+          ./build-filc/hef run artifacts-out/fib_checksum.hef --cache-dir "$CACHE_DIR" \
+            --report artifacts-out/fib_cold.json > artifacts-out/fib_hef_cold.out
+          ./build-filc/hef run artifacts-out/fib_checksum.hef --cache-dir "$CACHE_DIR" \
+            --report artifacts-out/fib_warm.json > artifacts-out/fib_hef_warm.out
+          ./build-filc/hef run artifacts-out/fib_checksum.self --cache-dir "$CACHE_DIR" \
+            > artifacts-out/fib_self.out
+
+          diff -u artifacts-out/fib_native.out artifacts-out/fib_hef_cold.out
+          diff -u artifacts-out/fib_native.out artifacts-out/fib_hef_warm.out
+          diff -u artifacts-out/fib_native.out artifacts-out/fib_self.out
+          grep -Eq '"cache_hit"[[:space:]]*:[[:space:]]*true' artifacts-out/fib_warm.json
+          grep -Eq '"translated_insts"[[:space:]]*:[[:space:]]*0' artifacts-out/fib_warm.json
+          grep -Eq '"translate_ns"[[:space:]]*:[[:space:]]*0' artifacts-out/fib_warm.json
+
+          # SIMD vs Scalar vs Native GCC bit-exact parity
+          ./build-filc/hef run artifacts-out/simd_dot.hef --profile simd --cache-dir "$CACHE_DIR" \
+            > artifacts-out/simd_hef_simd.out
+          ./build-filc/hef run artifacts-out/simd_dot.hef --profile scalar --cache-dir "$CACHE_DIR" \
+            > artifacts-out/simd_hef_scalar.out
+          diff -u artifacts-out/simd_native.out artifacts-out/simd_hef_simd.out
+          diff -u artifacts-out/simd_native.out artifacts-out/simd_hef_scalar.out
+
+          # Classic + Superset HLA workload
+          ./build-filc/hef run artifacts-out/classic_superset.hef --cache-dir "$CACHE_DIR" \
+            > artifacts-out/classic_superset.out
+
+          ./build-filc/hef cache stats --cache-dir "$CACHE_DIR"
+          ./build-filc/hef bench artifacts-out/fib_checksum.hef --iters 5
+
+      - name: Upload x86_64-compiled portable .hef/.self artifacts for cross-arch milestone
+        if: matrix.arch == 'x86_64'
+        uses: actions/upload-artifact@v4
+        with:
+          name: hef-x86_64-portable
+          path: |
+            artifacts-out/fib_checksum.hef
+            artifacts-out/fib_checksum.self
+            artifacts-out/simd_dot.hef
+            artifacts-out/classic_superset.hef
+            artifacts-out/fib_native.out
+            artifacts-out/simd_native.out
+            artifacts-out/classic_superset.out
+
+  cross-arch-milestone:
+    name: Cross-Arch Milestone (Compile x86_64 -> Run ARM64 Fil-C)
+    needs: filc-linux
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Cache Fil-C ${{ env.FILC_VERSION }} (aarch64)
+        id: cache-filc
+        uses: actions/cache@v4
+        with:
+          path: ~/filc-toolchain
+          key: filc-${{ env.FILC_VERSION }}-linux-aarch64-v1
+
+      - name: Install Fil-C ${{ env.FILC_VERSION }} (aarch64)
+        if: steps.cache-filc.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          mkdir -p ~/filc-toolchain
+          TARBALL="filc-${FILC_VERSION}-linux-aarch64.tar.xz"
+          URL="https://github.com/pizlonator/fil-c/releases/download/v${FILC_VERSION}/${TARBALL}"
+          curl -fSL "$URL" -o "/tmp/${TARBALL}"
+          tar -xJf "/tmp/${TARBALL}" -C ~/filc-toolchain
+          rm -f "/tmp/${TARBALL}"
+          cd ~/filc-toolchain/filc-${FILC_VERSION}-linux-aarch64
+          ./setup.sh
+
+      - name: Build ARM64 HEF runtime with Fil-C
+        run: |
+          set -euo pipefail
+          FILC_CC="$HOME/filc-toolchain/filc-${FILC_VERSION}-linux-aarch64/build/bin/clang"
+          cmake -S . -B build-arm64 \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_COMPILER="$FILC_CC" \
+            -DCMAKE_ASM_COMPILER="$FILC_CC" \
+            -DHEF_ASM=ON \
+            -DHEF_TESTS=OFF
+          cmake --build build-arm64 -j "$(nproc)"
+
+      - name: Download x86_64-compiled .hef and .self binaries
+        uses: actions/download-artifact@v4
+        with:
+          name: hef-x86_64-portable
+          path: x86_64-artifacts
+
+      - name: Execute x86_64-compiled .hef/.self on ARM64 and prove byte-exact parity
+        run: |
+          set -euo pipefail
+          CACHE_DIR="$PWD/arm64-cache"
+          mkdir -p arm64-out
+
+          # Native ARM64 gcc -O2 ground truth
+          gcc -O2 -Iinclude examples/fib_checksum.c -o arm64-out/fib_native_arm64
+          gcc -O2 -Iinclude examples/simd_dot.c -o arm64-out/simd_native_arm64
+          ./arm64-out/fib_native_arm64  > arm64-out/fib_native_arm64.out
+          ./arm64-out/simd_native_arm64 > arm64-out/simd_native_arm64.out
+
+          # Run exact x86_64-compiled .hef and .self containers on ARM64 (NEON + Scalar + Warm CAS)
+          ./build-arm64/hef run x86_64-artifacts/fib_checksum.hef --cache-dir "$CACHE_DIR" \
+            --report arm64-out/fib_cold.json > arm64-out/fib_arm64_cold.out
+          ./build-arm64/hef run x86_64-artifacts/fib_checksum.hef --cache-dir "$CACHE_DIR" \
+            --report arm64-out/fib_warm.json > arm64-out/fib_arm64_warm.out
+          ./build-arm64/hef run x86_64-artifacts/fib_checksum.self --cache-dir "$CACHE_DIR" \
+            > arm64-out/fib_arm64_self.out
+
+          ./build-arm64/hef run x86_64-artifacts/simd_dot.hef --profile simd --cache-dir "$CACHE_DIR" \
+            > arm64-out/simd_arm64_neon.out
+          ./build-arm64/hef run x86_64-artifacts/simd_dot.hef --profile scalar --cache-dir "$CACHE_DIR" \
+            > arm64-out/simd_arm64_scalar.out
+          ./build-arm64/hef run x86_64-artifacts/classic_superset.hef --cache-dir "$CACHE_DIR" \
+            > arm64-out/classic_arm64.out
+
+          # Byte-exact cross-architecture parity checks
+          diff -u x86_64-artifacts/fib_native.out arm64-out/fib_native_arm64.out
+          diff -u x86_64-artifacts/fib_native.out arm64-out/fib_arm64_cold.out
+          diff -u x86_64-artifacts/fib_native.out arm64-out/fib_arm64_warm.out
+          diff -u x86_64-artifacts/fib_native.out arm64-out/fib_arm64_self.out
+
+          diff -u x86_64-artifacts/simd_native.out arm64-out/simd_native_arm64.out
+          diff -u x86_64-artifacts/simd_native.out arm64-out/simd_arm64_neon.out
+          diff -u x86_64-artifacts/simd_native.out arm64-out/simd_arm64_scalar.out
+
+          diff -u x86_64-artifacts/classic_superset.out arm64-out/classic_arm64.out
+
+          # Prove zero-translation warm start on ARM64
+          grep -Eq '"cache_hit"[[:space:]]*:[[:space:]]*true' arm64-out/fib_warm.json
+          grep -Eq '"translated_insts"[[:space:]]*:[[:space:]]*0' arm64-out/fib_warm.json
+          grep -Eq '"translate_ns"[[:space:]]*:[[:space:]]*0' arm64-out/fib_warm.json
+
+          echo "=== Cross-Architecture Milestone PASSED (x86_64 .hef/.self -> ARM64 Fil-C) ==="
+          cat arm64-out/fib_arm64_warm.out
+          cat arm64-out/simd_arm64_neon.out
+
+  native-linux:
+    name: Native Linux (${{ matrix.arch }} / ${{ matrix.cc }} / ${{ matrix.mode }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+            cc: gcc
+            mode: release
+            sanitize: "OFF"
+          - arch: x86_64
+            runner: ubuntu-24.04
+            cc: clang
+            mode: asan-ubsan
+            sanitize: "ON"
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+            cc: gcc
+            mode: release
+            sanitize: "OFF"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Configure & Build
+        run: |
+          set -euo pipefail
+          BUILD_TYPE="Release"
+          if [ "${{ matrix.sanitize }}" = "ON" ]; then
+            BUILD_TYPE="RelWithDebInfo"
+          fi
+          cmake -S . -B build-native \
+            -DCMAKE_BUILD_TYPE="$BUILD_TYPE" \
+            -DCMAKE_C_COMPILER="${{ matrix.cc }}" \
+            -DCMAKE_ASM_COMPILER="${{ matrix.cc }}" \
+            -DHEF_ASM=ON \
+            -DHEF_SANITIZE=${{ matrix.sanitize }} \
+            -DHEF_TESTS=ON
+          cmake --build build-native -j "$(nproc)"
+
+      - name: Run tests & benchmark
+        run: |
+          set -euo pipefail
+          ./build-native/hef version
+          ./build-native/hef doctor --json > /dev/null
+          ctest --test-dir build-native --output-on-failure
+          ./build-native/hef compile examples/fib_checksum.c -o /tmp/fib_bench.hef
+          ./build-native/hef bench /tmp/fib_bench.hef --iters 5
+
+      - name: Run Clang libFuzzer smoke suite (3 targets x 3s)
+        if: matrix.cc == 'clang' && matrix.arch == 'x86_64'
+        run: |
+          set -euo pipefail
+          cmake -S . -B build-fuzz \
+            -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DCMAKE_C_COMPILER=clang \
+            -DCMAKE_ASM_COMPILER=clang \
+            -DHEF_ASM=ON \
+            -DHEF_FUZZ=ON \
+            -DHEF_TESTS=OFF
+          cmake --build build-fuzz -j "$(nproc)"
+          for tgt in fuzz_hef_container fuzz_hla_asm fuzz_c_frontend; do
+            echo "=== libFuzzer smoke: ${tgt} ==="
+            "./build-fuzz/${tgt}" -max_total_time=3 -print_final_stats=1
+          done

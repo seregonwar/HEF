@@ -53,3 +53,15 @@ dkms.conf
 
 # debug information files
 *.dwo
+
+# Build directories & local caches
+build/
+build-*/
+.hef-cache/
+.fastci/
+.fastci-dogfood/
+*.hef
+*.self
+report-*.json
+trace-*.json
+

@@ -1,0 +1,45 @@
+; HEF Superset HLA example: exercises Classic + Superset HLA lowering to Canonical HLA
+; Compile & run: hef compile examples/classic_superset.hla -o classic_superset.hef && hef run classic_superset.hef
+.mode superset
+.entry main
+.rodata banner "HEF Classic+Superset HLA OK\n"
+
+.func main 0 0
+    ; Print banner via HEF SDK write (r0 = rodata ptr, r1 = length)
+    lea_ro r0, banner
+    movi r1, 28
+    hostcall write
+
+    ; Superset scalar multiply-add: r3 = r1 * r2 + r3  => 7 * 9 + 100 = 163
+    movi r1, 7
+    movi r2, 9
+    movi r3, 100
+    super_madd r3, r1, r2
+    mov r0, r3
+    hostcall print_i64
+
+    ; Superset min / max
+    movi r4, -42
+    movi r5, 19
+    super_min r0, r4, r5
+    hostcall print_i64
+    super_max r0, r4, r5
+    hostcall print_i64
+
+    ; Superset vector FMA & dot product on 4x IEEE-754 float32
+    ; v0 = [1.5, 1.5, 1.5, 1.5], v1 = [2.0, 2.0, 2.0, 2.0], v2 = [0.5, 0.5, 0.5, 0.5]
+    vec_splat_f32 v0, 1.5
+    vec_splat_f32 v1, 2.0
+    vec_splat_f32 v2, 0.5
+    ; v0 = v0 + v1 * v2 = [2.5, 2.5, 2.5, 2.5]
+    super_vec_fma v0, v1, v2
+    ; r0 = dot(v0, v1) = 4 * (2.5 * 2.0) = 20.0f => IEEE-754 bits 0x41A00000 (1101004800)
+    super_vec_dot r0, v0, v1
+    hostcall print_u64
+
+    ; Zero scratch memory region [0..64)
+    movi r6, 0
+    super_mem_zero r6, 64
+
+    movi r0, 0
+    ret r0

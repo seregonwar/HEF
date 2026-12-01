@@ -1,0 +1,53 @@
+{
+  "version": "1",
+  "name": "hef-pipeline",
+  "cache_dir": ".fastci/cas",
+  "jobs": [
+    {
+      "id": "compile-fib",
+      "name": "Compile fib_checksum.c to .hef",
+      "shell": "${HEF_BIN:-./build-filc/hef} compile examples/fib_checksum.c -o .hef-pipeline/fib_checksum.hef",
+      "inputs": ["examples/fib_checksum.c", "include/hef/sdk.h"],
+      "outputs": [".hef-pipeline/fib_checksum.hef"]
+    },
+    {
+      "id": "compile-simd",
+      "name": "Compile simd_dot.c to .hef",
+      "shell": "${HEF_BIN:-./build-filc/hef} compile examples/simd_dot.c -o .hef-pipeline/simd_dot.hef",
+      "inputs": ["examples/simd_dot.c", "include/hef/sdk.h"],
+      "outputs": [".hef-pipeline/simd_dot.hef"]
+    },
+    {
+      "id": "compile-hla",
+      "name": "Compile classic_superset.hla to .hef",
+      "shell": "${HEF_BIN:-./build-filc/hef} compile examples/classic_superset.hla -o .hef-pipeline/classic_superset.hef",
+      "inputs": ["examples/classic_superset.hla"],
+      "outputs": [".hef-pipeline/classic_superset.hef"]
+    },
+    {
+      "id": "verify-all",
+      "name": "Verify .hef containers and wrap .self",
+      "deps": ["compile-fib", "compile-simd", "compile-hla"],
+      "shell": "${HEF_BIN:-./build-filc/hef} verify .hef-pipeline/fib_checksum.hef && ${HEF_BIN:-./build-filc/hef} verify .hef-pipeline/simd_dot.hef && ${HEF_BIN:-./build-filc/hef} verify .hef-pipeline/classic_superset.hef && ${HEF_BIN:-./build-filc/hef} wrap .hef-pipeline/fib_checksum.hef -o .hef-pipeline/fib_checksum.self",
+      "inputs": [
+        ".hef-pipeline/fib_checksum.hef",
+        ".hef-pipeline/simd_dot.hef",
+        ".hef-pipeline/classic_superset.hef"
+      ],
+      "outputs": [".hef-pipeline/fib_checksum.self"]
+    },
+    {
+      "id": "run-all",
+      "name": "Execute .hef and .self through Host Runtime",
+      "deps": ["verify-all"],
+      "shell": "${HEF_BIN:-./build-filc/hef} run .hef-pipeline/fib_checksum.hef --cache-dir .hef-pipeline/cache && ${HEF_BIN:-./build-filc/hef} run .hef-pipeline/simd_dot.hef --cache-dir .hef-pipeline/cache && ${HEF_BIN:-./build-filc/hef} run .hef-pipeline/classic_superset.hef --cache-dir .hef-pipeline/cache && ${HEF_BIN:-./build-filc/hef} run .hef-pipeline/fib_checksum.self --cache-dir .hef-pipeline/cache",
+      "inputs": [
+        ".hef-pipeline/fib_checksum.hef",
+        ".hef-pipeline/simd_dot.hef",
+        ".hef-pipeline/classic_superset.hef",
+        ".hef-pipeline/fib_checksum.self"
+      ],
+      "outputs": []
+    }
+  ]
+}
