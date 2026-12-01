@@ -23,8 +23,8 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
 
     hef_hla_prog_t prog;
     hef_err_t      err;
-    if (hef_compile_c_source((const char *)data, size, &opts, &prog, &err) == HEF_OK) {
-        if (hef_hla_verify(&prog, &err) == HEF_OK) {
+    if (hef_compile_c_source((const char *)data, size, &opts, &prog, NULL, &err) == HEF_OK) {
+        if (hef_hla_verify(&prog, true, &err) == HEF_OK) {
             uint8_t *hef_buf = NULL;
             size_t   hef_len = 0U;
             if (hef_container_encode(&prog, NULL, 0U, "sandbox-default",

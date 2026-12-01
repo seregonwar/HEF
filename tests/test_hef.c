@@ -155,26 +155,26 @@ static void test_hla_superset_and_verifier(void) {
     hef_err_t      err;
     hef_err_clear(&err);
 
-    HEF_CHECK(hef_hla_assemble(k_src, sizeof(k_src) - 1U, &prog, &err) == HEF_OK,
+    HEF_CHECK(hef_hla_assemble(k_src, sizeof(k_src) - 1U, "test.hla", &prog, &err) == HEF_OK,
               "assemble superset HLA");
     HEF_CHECK(prog.source_mode == HEF_HLA_MODE_SUPERSET, "source mode should be superset");
     HEF_CHECK(!prog.is_canonical, "superset program must not be canonical before lowering");
 
     /* Verifier MUST reject non-canonical superset program */
-    HEF_CHECK(hef_hla_verify(&prog, &err) != HEF_OK,
+    HEF_CHECK(hef_hla_verify(&prog, true, &err) != HEF_OK,
               "verifier must reject unlowered superset opcodes");
 
     /* Lower to Canonical HLA and optimize */
-    HEF_CHECK(hef_hla_canonicalize(&prog, &err) == HEF_OK, "canonicalize superset HLA");
+    HEF_CHECK(hef_hla_lower_to_canonical(&prog, &err) == HEF_OK, "canonicalize superset HLA");
     HEF_CHECK(prog.is_canonical, "program must be canonical after lowering");
-    HEF_CHECK(hef_hla_optimize(&prog, &err) == HEF_OK, "optimize canonical HLA");
-    HEF_CHECK(hef_hla_verify(&prog, &err) == HEF_OK, "verify canonical HLA");
+    HEF_CHECK(hef_hla_optimize(&prog, NULL, &err) == HEF_OK, "optimize canonical HLA");
+    HEF_CHECK(hef_hla_verify(&prog, true, &err) == HEF_OK, "verify canonical HLA");
 
     /* Negative verifier tests on corrupted canonical IR */
     hef_hla_func_t *fn = &prog.funcs[0];
     uint8_t orig_dst = fn->insts[0].dst;
     fn->insts[0].dst = 99U; /* Out-of-bounds scalar register */
-    HEF_CHECK(hef_hla_verify(&prog, &err) != HEF_OK, "verifier must reject OOB register");
+    HEF_CHECK(hef_hla_verify(&prog, true, &err) != HEF_OK, "verifier must reject OOB register");
     fn->insts[0].dst = orig_dst;
 
     /* Inject OOB jump target */
@@ -182,17 +182,17 @@ static void test_hla_superset_and_verifier(void) {
     memset(&fn->insts[0], 0, sizeof(fn->insts[0]));
     fn->insts[0].opcode = (uint8_t)HLA_OP_JMP;
     fn->insts[0].imm    = 99999;
-    HEF_CHECK(hef_hla_verify(&prog, &err) != HEF_OK, "verifier must reject OOB jump target");
+    HEF_CHECK(hef_hla_verify(&prog, true, &err) != HEF_OK, "verifier must reject OOB jump target");
     fn->insts[0] = saved_inst;
 
     /* Corrupt last instruction (missing RET terminator) */
     uint32_t last_idx = fn->inst_count - 1U;
     hef_hla_inst_t saved_last = fn->insts[last_idx];
     fn->insts[last_idx].opcode = (uint8_t)HLA_OP_NOP;
-    HEF_CHECK(hef_hla_verify(&prog, &err) != HEF_OK, "verifier must reject missing terminator");
+    HEF_CHECK(hef_hla_verify(&prog, true, &err) != HEF_OK, "verifier must reject missing terminator");
     fn->insts[last_idx] = saved_last;
 
-    HEF_CHECK(hef_hla_verify(&prog, &err) == HEF_OK, "restored program must pass verifier");
+    HEF_CHECK(hef_hla_verify(&prog, true, &err) == HEF_OK, "restored program must pass verifier");
     hef_hla_prog_free(&prog);
 }
 
@@ -216,9 +216,9 @@ static void test_container_fpm_and_self_roundtrip(void) {
     hef_hla_prog_t prog;
     hef_err_t      err;
     hef_err_clear(&err);
-    HEF_CHECK(hef_compile_c_source(k_c_src, sizeof(k_c_src) - 1U, &copts, &prog, &err) == HEF_OK,
+    HEF_CHECK(hef_compile_c_source(k_c_src, sizeof(k_c_src) - 1U, &copts, &prog, NULL, &err) == HEF_OK,
               "compile C source to Canonical HLA");
-    HEF_CHECK(hef_hla_verify(&prog, &err) == HEF_OK, "verify compiled HLA");
+    HEF_CHECK(hef_hla_verify(&prog, true, &err) == HEF_OK, "verify compiled HLA");
 
     /* Fast Path Map build -> serialize -> deserialize -> verify */
     hef_fpm_t fpm;
@@ -331,7 +331,7 @@ static void test_wx_elf64_both_architectures(void) {
     hef_hla_prog_t prog;
     hef_fpm_t      fpm;
     hef_err_t      err;
-    HEF_CHECK(hef_compile_c_source(k_src, sizeof(k_src) - 1U, &copts, &prog, &err) == HEF_OK,
+    HEF_CHECK(hef_compile_c_source(k_src, sizeof(k_src) - 1U, &copts, &prog, NULL, &err) == HEF_OK,
               "compile C source");
     HEF_CHECK(hef_fpm_build(&prog, &fpm, &err) == HEF_OK, "build FPM");
 
@@ -424,7 +424,7 @@ static void test_runtime_e2e_cache_parity_and_traps(void) {
 
     hef_hla_prog_t prog;
     hef_err_t      err;
-    HEF_CHECK(hef_compile_c_source(k_fib_src, sizeof(k_fib_src) - 1U, &copts, &prog, &err) == HEF_OK,
+    HEF_CHECK(hef_compile_c_source(k_fib_src, sizeof(k_fib_src) - 1U, &copts, &prog, NULL, &err) == HEF_OK,
               "compile fib C source");
     HEF_CHECK(hef_container_write_file(hef_path, &prog, NULL, "sandbox-default", NULL, &err) == HEF_OK,
               "write fib.hef");
@@ -531,7 +531,7 @@ static void test_runtime_e2e_cache_parity_and_traps(void) {
 
     char vec_hef[FCI_MAX_PATH];
     (void)fci_path_join(vec_hef, sizeof(vec_hef), tmpdir, "vec.hef");
-    HEF_CHECK(hef_compile_c_source(k_vec_src, sizeof(k_vec_src) - 1U, &copts, &prog, &err) == HEF_OK,
+    HEF_CHECK(hef_compile_c_source(k_vec_src, sizeof(k_vec_src) - 1U, &copts, &prog, NULL, &err) == HEF_OK,
               "compile vector test");
     HEF_CHECK(hef_container_write_file(vec_hef, &prog, NULL, "sandbox-default", NULL, &err) == HEF_OK,
               "write vec.hef");
@@ -568,7 +568,7 @@ static void test_runtime_e2e_cache_parity_and_traps(void) {
 
     char div0_hef[FCI_MAX_PATH];
     (void)fci_path_join(div0_hef, sizeof(div0_hef), tmpdir, "div0.hef");
-    HEF_CHECK(hef_compile_c_source(k_div0_src, sizeof(k_div0_src) - 1U, &copts, &prog, &err) == HEF_OK,
+    HEF_CHECK(hef_compile_c_source(k_div0_src, sizeof(k_div0_src) - 1U, &copts, &prog, NULL, &err) == HEF_OK,
               "compile div0 test");
     HEF_CHECK(hef_container_write_file(div0_hef, &prog, NULL, "sandbox-default", NULL, &err) == HEF_OK,
               "write div0.hef");
@@ -606,11 +606,11 @@ static void test_runtime_e2e_cache_parity_and_traps(void) {
 
     char hla_hef[FCI_MAX_PATH];
     (void)fci_path_join(hla_hef, sizeof(hla_hef), tmpdir, "hla.hef");
-    HEF_CHECK(hef_hla_assemble(k_hla_e2e, sizeof(k_hla_e2e) - 1U, &prog, &err) == HEF_OK,
+    HEF_CHECK(hef_hla_assemble(k_hla_e2e, sizeof(k_hla_e2e) - 1U, "hla_e2e", &prog, &err) == HEF_OK,
               "assemble superset e2e");
-    HEF_CHECK(hef_hla_canonicalize(&prog, &err) == HEF_OK, "canonicalize superset e2e");
-    HEF_CHECK(hef_hla_optimize(&prog, &err) == HEF_OK, "optimize superset e2e");
-    HEF_CHECK(hef_hla_verify(&prog, &err) == HEF_OK, "verify superset e2e");
+    HEF_CHECK(hef_hla_lower_to_canonical(&prog, &err) == HEF_OK, "canonicalize superset e2e");
+    HEF_CHECK(hef_hla_optimize(&prog, NULL, &err) == HEF_OK, "optimize superset e2e");
+    HEF_CHECK(hef_hla_verify(&prog, true, &err) == HEF_OK, "verify superset e2e");
     HEF_CHECK(hef_container_write_file(hla_hef, &prog, NULL, "sandbox-default", NULL, &err) == HEF_OK,
               "write hla.hef");
     hef_hla_prog_free(&prog);

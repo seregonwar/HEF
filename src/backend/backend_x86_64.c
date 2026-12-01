@@ -152,24 +152,26 @@ static int32_t v_off(uint8_t v) {
 }
 
 static void x_ld_rbp64(x64_emit_t *e, uint8_t reg, int32_t disp) {
-    x_b3(e, (uint8_t)(0x48U | ((reg >> 3U) << 2U)), 0x8BU, (uint8_t)(0x85U | ((reg & 7U) << 3U)));
+    x_b3(e, (uint8_t)(0x48U | (((uint32_t)reg >> 3U) << 2U)), 0x8BU,
+         (uint8_t)(0x85U | (((uint32_t)reg & 7U) << 3U)));
     x_u32(e, (uint32_t)disp);
 }
 
 static void x_st_rbp64(x64_emit_t *e, int32_t disp, uint8_t reg) {
-    x_b3(e, (uint8_t)(0x48U | ((reg >> 3U) << 2U)), 0x89U, (uint8_t)(0x85U | ((reg & 7U) << 3U)));
+    x_b3(e, (uint8_t)(0x48U | (((uint32_t)reg >> 3U) << 2U)), 0x89U,
+         (uint8_t)(0x85U | (((uint32_t)reg & 7U) << 3U)));
     x_u32(e, (uint32_t)disp);
 }
 
 static void x_ld_rbp32(x64_emit_t *e, uint8_t reg, int32_t disp) {
     if (reg >= 8U) x_b1(e, 0x44U);
-    x_b2(e, 0x8BU, (uint8_t)(0x85U | ((reg & 7U) << 3U)));
+    x_b2(e, 0x8BU, (uint8_t)(0x85U | (((uint32_t)reg & 7U) << 3U)));
     x_u32(e, (uint32_t)disp);
 }
 
 static void x_st_rbp32(x64_emit_t *e, int32_t disp, uint8_t reg) {
     if (reg >= 8U) x_b1(e, 0x44U);
-    x_b2(e, 0x89U, (uint8_t)(0x85U | ((reg & 7U) << 3U)));
+    x_b2(e, 0x89U, (uint8_t)(0x85U | (((uint32_t)reg & 7U) << 3U)));
     x_u32(e, (uint32_t)disp);
 }
 
