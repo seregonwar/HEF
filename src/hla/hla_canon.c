@@ -313,11 +313,12 @@ hef_status_t hef_hla_optimize(hef_hla_prog_t *prog, uint32_t *folded_ops_out, he
                     in->opcode = HLA_OP_NOP;
                     folded++;
                 } else if (s_known[in->src1]) {
+                    int64_t val      = s_val[in->src1];
                     in->opcode       = HLA_OP_MOVI;
                     in->src1         = 0U;
-                    in->imm          = s_val[in->src1];
+                    in->imm          = val;
                     s_known[in->dst] = true;
-                    s_val[in->dst]   = in->imm;
+                    s_val[in->dst]   = val;
                     folded++;
                 } else {
                     s_known[in->dst] = false;
@@ -416,7 +417,9 @@ hef_status_t hef_hla_optimize(hef_hla_prog_t *prog, uint32_t *folded_ops_out, he
                     case HLA_OP_XOR:     res = a ^ b; break;
                     case HLA_OP_SHL:     res = a << sh; break;
                     case HLA_OP_SHR:     res = a >> sh; break;
-                    case HLA_OP_SAR:     res = (uint64_t)(sa >> sh); break;
+                    case HLA_OP_SAR:
+                        res = (sa < 0 && sh > 0U) ? (~((~a) >> sh)) : (a >> sh);
+                        break;
                     case HLA_OP_CMP_EQ:  res = (a == b) ? 1ULL : 0ULL; break;
                     case HLA_OP_CMP_NE:  res = (a != b) ? 1ULL : 0ULL; break;
                     case HLA_OP_CMP_LT:  res = (sa < sb) ? 1ULL : 0ULL; break;

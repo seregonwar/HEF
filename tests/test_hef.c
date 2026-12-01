@@ -619,9 +619,13 @@ static void test_runtime_e2e_cache_parity_and_traps(void) {
     HEF_CHECK(hef_runtime_run_file(hla_hef, &ropts, &r_hla, &err) == HEF_OK, "run hla.hef");
     HEF_CHECK(r_hla.exit_code == 0, "hla.hef exit 0");
     static const char k_hla_exp[] = "SUP:163\n1101004800\n";
-    HEF_CHECK(r_hla.stdout_buf != NULL && r_hla.stdout_len == sizeof(k_hla_exp) - 1U &&
-              memcmp(r_hla.stdout_buf, k_hla_exp, r_hla.stdout_len) == 0,
-              "superset HLA E2E stdout mismatch");
+    if (r_hla.stdout_buf == NULL || r_hla.stdout_len != sizeof(k_hla_exp) - 1U ||
+        memcmp(r_hla.stdout_buf, k_hla_exp, r_hla.stdout_len) != 0) {
+        (void)fprintf(stderr, "superset HLA E2E stdout got (%zu bytes): '%s'\n",
+                      r_hla.stdout_len, r_hla.stdout_buf ? r_hla.stdout_buf : "(null)");
+        hef_run_result_free(&r_hla);
+        HEF_CHECK(false, "superset HLA E2E stdout mismatch");
+    }
     hef_run_result_free(&r_hla);
 
     /* 5G. Cache stats, GC, and clear */
