@@ -585,7 +585,20 @@ jobs:
           Copy-Item x86_64-artifacts\hef-showcase.hef stage-win\hef-showcase.hef
 
           $makensis = (Get-Command makensis -ErrorAction SilentlyContinue).Source
-          if (-not $makensis) { $makensis = "C:\Program Files (x86)\NSIS\makensis.exe" }
+          if (-not $makensis -and (Test-Path "C:\Program Files (x86)\NSIS\makensis.exe")) {
+            $makensis = "C:\Program Files (x86)\NSIS\makensis.exe"
+          }
+          if (-not $makensis) {
+            choco install nsis -y --no-progress
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            if (Test-Path "C:\Program Files (x86)\NSIS\makensis.exe") {
+              $makensis = "C:\Program Files (x86)\NSIS\makensis.exe"
+            } elseif (Test-Path "C:\Program Files\NSIS\makensis.exe") {
+              $makensis = "C:\Program Files\NSIS\makensis.exe"
+            } else {
+              $makensis = (Get-Command makensis).Source
+            }
+          }
           & $makensis /DHEF_VERSION=0.1.0 /DHEF_STAGE_DIR="$PWD\stage-win" /DHEF_OUT_FILE="$PWD\dist-win\HEF-Desktop-0.1.0-windows-x64-setup.exe" installer\windows\hef-desktop.nsi
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Get-Item dist-win\HEF-Desktop-0.1.0-windows-x64-setup.exe
