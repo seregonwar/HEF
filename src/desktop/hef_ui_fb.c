@@ -400,7 +400,7 @@ void hef_ui_fill_host_meta(hef_ui_host_meta_t *meta,
                           : (isa == HEF_ISA_X86_64)  ? "x86_64" : "unknown";
     meta->isa_id    = (int64_t)isa;
     meta->cache_hit = cache_hit ? 1 : 0;
-    meta->cpu_cores = (int64_t)fci_cpu_count();
+    meta->cpu_cores = (int64_t)fci_os_cpu_count();
 
     snprintf(meta->os_arch_label, sizeof(meta->os_arch_label), "%s %s (%lld cores)",
              os_name, arch_name, (long long)meta->cpu_cores);
