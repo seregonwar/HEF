@@ -151,6 +151,7 @@ typedef struct {
     hef_err_t        *err;
     hef_status_t      status;
     uint32_t          expr_depth;
+    uint32_t          stmt_depth;
 } hef_cc_t;
 
 static void hef_cc_fail(hef_cc_t *cc, hef_status_t st, const char *msg) {
@@ -920,6 +921,7 @@ static bool hef_cc_parse_primary(hef_cc_t *cc) {
 static bool hef_cc_parse_unary(hef_cc_t *cc) {
     if (cc->status != HEF_OK) return false;
     if (++cc->expr_depth > 128U) {
+        cc->expr_depth--;
         hef_cc_fail(cc, HEF_ERR_LIMIT, "expression nesting depth exceeded");
         return false;
     }
@@ -1166,6 +1168,12 @@ static bool hef_cc_parse_logor(hef_cc_t *cc) {
 }
 
 static bool hef_cc_parse_ternary(hef_cc_t *cc) {
+    if (cc->status != HEF_OK) return false;
+    if (++cc->expr_depth > 128U) {
+        cc->expr_depth--;
+        hef_cc_fail(cc, HEF_ERR_LIMIT, "expression nesting depth exceeded");
+        return false;
+    }
     bool lu = hef_cc_parse_logor(cc);
     if (cc->status == HEF_OK && cc->cur.kind == TOK_QMARK) {
         hef_cc_advance(cc);
@@ -1180,8 +1188,10 @@ static bool hef_cc_parse_ternary(hef_cc_t *cc) {
             cc->cur_fn->insts[jz_pc].imm  = (int64_t)else_pc;
             cc->cur_fn->insts[jmp_pc].imm = (int64_t)end_pc;
         }
+        cc->expr_depth--;
         return tu || fu;
     }
+    cc->expr_depth--;
     return lu;
 }
 
@@ -1194,9 +1204,15 @@ static bool hef_cc_is_assign_op(hef_tok_kind_t k) {
 
 static bool hef_cc_parse_expr(hef_cc_t *cc) {
     if (cc->status != HEF_OK) return false;
+    if (++cc->expr_depth > 128U) {
+        cc->expr_depth--;
+        hef_cc_fail(cc, HEF_ERR_LIMIT, "expression nesting depth exceeded");
+        return false;
+    }
     if (cc->cur.kind == TOK_IDENT && hef_cc_is_assign_op(hef_cc_peek(cc).kind)) {
         hef_local_t *loc = hef_cc_find_local(cc, cc->cur.text);
         if (loc == NULL) {
+            cc->expr_depth--;
             hef_cc_fail(cc, HEF_ERR_PARSE, "assignment to undeclared variable");
             return false;
         }
@@ -1223,9 +1239,12 @@ static bool hef_cc_parse_expr(hef_cc_t *cc) {
             (void)hef_cc_emit(cc, hop, 0U, 1U, 0U, 0U, 0);
         }
         (void)hef_cc_emit(cc, HLA_OP_STORE64, 0U, 0U, 0U, 0U, (int64_t)loc->frame_off);
+        cc->expr_depth--;
         return loc->is_unsigned;
     }
-    return hef_cc_parse_ternary(cc);
+    bool res = hef_cc_parse_ternary(cc);
+    cc->expr_depth--;
+    return res;
 }
 
 static void hef_cc_parse_stmt(hef_cc_t *cc);
@@ -1270,7 +1289,14 @@ static void hef_cc_parse_var_decl(hef_cc_t *cc, bool expect_semi) {
 }
 
 static void hef_cc_parse_block(hef_cc_t *cc) {
+    if (cc->status != HEF_OK) return;
+    if (++cc->stmt_depth > 64U) {
+        cc->stmt_depth--;
+        hef_cc_fail(cc, HEF_ERR_LIMIT, "statement nesting depth exceeded");
+        return;
+    }
     if (!hef_cc_expect(cc, TOK_LBRACE, "expected '{'")) {
+        cc->stmt_depth--;
         return;
     }
     uint32_t saved_locals = cc->local_count;
@@ -1283,11 +1309,10 @@ static void hef_cc_parse_block(hef_cc_t *cc) {
     cc->local_count = saved_locals;
     cc->next_slot   = saved_slot;
     (void)hef_cc_expect(cc, TOK_RBRACE, "expected '}'");
+    cc->stmt_depth--;
 }
 
-static void hef_cc_parse_stmt(hef_cc_t *cc) {
-    if (cc->status != HEF_OK) return;
-
+static void hef_cc_parse_stmt_body(hef_cc_t *cc) {
     if (cc->cur.kind == TOK_LBRACE) {
         hef_cc_parse_block(cc);
         return;
@@ -1464,6 +1489,17 @@ static void hef_cc_parse_stmt(hef_cc_t *cc) {
 
     (void)hef_cc_parse_expr(cc);
     (void)hef_cc_expect(cc, TOK_SEMI, "expected ';' after expression");
+}
+
+static void hef_cc_parse_stmt(hef_cc_t *cc) {
+    if (cc->status != HEF_OK) return;
+    if (++cc->stmt_depth > 64U) {
+        cc->stmt_depth--;
+        hef_cc_fail(cc, HEF_ERR_LIMIT, "statement nesting depth exceeded");
+        return;
+    }
+    hef_cc_parse_stmt_body(cc);
+    cc->stmt_depth--;
 }
 
 static void hef_cc_parse_function(hef_cc_t *cc) {

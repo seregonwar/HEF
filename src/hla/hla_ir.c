@@ -280,7 +280,13 @@ hef_status_t hef_hla_serialize_code(const hef_hla_prog_t *prog,
 hef_status_t hef_hla_deserialize_code(const uint8_t *buf, size_t len,
                                       hef_hla_prog_t *prog,
                                       hef_err_t *err) {
-    if (buf == NULL || prog == NULL || len < 24U) {
+    if (prog == NULL) {
+        hef_err_set(err, HEF_ERR_INVALID_ARG, "null output HLA program");
+        return HEF_ERR_INVALID_ARG;
+    }
+    memset(prog, 0, sizeof(*prog));
+
+    if (buf == NULL || len < 24U) {
         hef_err_set(err, HEF_ERR_FORMAT, "truncated HLA code section");
         return HEF_ERR_FORMAT;
     }
@@ -315,13 +321,15 @@ hef_status_t hef_hla_deserialize_code(const uint8_t *buf, size_t len,
                              ? HEF_HLA_MODE_SUPERSET
                              : HEF_HLA_MODE_CLASSIC;
 
-    size_t   pos         = 24U;
-    uint32_t total_insts = 0U;
+    hef_status_t st          = HEF_OK;
+    size_t       pos         = 24U;
+    uint32_t     total_insts = 0U;
 
     for (uint32_t i = 0U; i < func_count; ++i) {
         if (len - pos < 12U) {
             hef_err_set(err, HEF_ERR_FORMAT, "truncated HLA function header %u", i);
-            return HEF_ERR_FORMAT;
+            st = HEF_ERR_FORMAT;
+            goto fail;
         }
         uint16_t nlen        = hef_read_u16_le(buf + pos);
         uint8_t  param_count = buf[pos + 2U];
@@ -332,7 +340,8 @@ hef_status_t hef_hla_deserialize_code(const uint8_t *buf, size_t len,
 
         if (nlen == 0U || nlen >= HEF_MAX_FUNC_NAME || len - pos < (size_t)nlen) {
             hef_err_set(err, HEF_ERR_FORMAT, "invalid HLA function name length %u", nlen);
-            return HEF_ERR_FORMAT;
+            st = HEF_ERR_FORMAT;
+            goto fail;
         }
         char name_buf[HEF_MAX_FUNC_NAME];
         memcpy(name_buf, buf + pos, nlen);
@@ -342,31 +351,35 @@ hef_status_t hef_hla_deserialize_code(const uint8_t *buf, size_t len,
         if (inst_count == 0U || inst_count > HEF_MAX_FUNC_INSTS) {
             hef_err_set(err, HEF_ERR_FORMAT, "invalid instruction count %u in '%s'",
                         inst_count, name_buf);
-            return HEF_ERR_FORMAT;
+            st = HEF_ERR_FORMAT;
+            goto fail;
         }
         if (total_insts > HEF_MAX_TOTAL_INSTS - inst_count) {
             hef_err_set(err, HEF_ERR_LIMIT, "total HLA instruction count exceeds limit");
-            return HEF_ERR_LIMIT;
+            st = HEF_ERR_LIMIT;
+            goto fail;
         }
         total_insts += inst_count;
 
         size_t inst_bytes = (size_t)inst_count * 16U;
         if (len - pos < inst_bytes) {
             hef_err_set(err, HEF_ERR_FORMAT, "truncated instruction stream in '%s'", name_buf);
-            return HEF_ERR_FORMAT;
+            st = HEF_ERR_FORMAT;
+            goto fail;
         }
 
-        uint32_t     fidx = 0U;
-        hef_status_t st   = hef_hla_add_func(prog, name_buf, param_count, frame_size, &fidx, err);
+        uint32_t fidx = 0U;
+        st = hef_hla_add_func(prog, name_buf, param_count, frame_size, &fidx, err);
         if (st != HEF_OK) {
-            return st;
+            goto fail;
         }
         hef_hla_func_t *fn = &prog->funcs[fidx];
         fn->returns_vec    = returns_vec;
         fn->insts          = (hef_hla_inst_t *)malloc((size_t)inst_count * sizeof(hef_hla_inst_t));
         if (fn->insts == NULL) {
             hef_err_set(err, HEF_ERR_OOM, "out of memory decoding HLA instructions");
-            return HEF_ERR_OOM;
+            st = HEF_ERR_OOM;
+            goto fail;
         }
         fn->inst_cap   = inst_count;
         fn->inst_count = inst_count;
@@ -378,8 +391,13 @@ hef_status_t hef_hla_deserialize_code(const uint8_t *buf, size_t len,
 
     if (pos != len) {
         hef_err_set(err, HEF_ERR_FORMAT, "trailing bytes (%zu) in HLA code section", len - pos);
-        return HEF_ERR_FORMAT;
+        st = HEF_ERR_FORMAT;
+        goto fail;
     }
 
     return HEF_OK;
+
+fail:
+    hef_hla_prog_free(prog);
+    return st;
 }

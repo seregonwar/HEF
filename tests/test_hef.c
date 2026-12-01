@@ -265,6 +265,21 @@ static void test_container_fpm_and_self_roundtrip(void) {
               "payload bit-flip must fail BLAKE3 check");
     hef_buf[hef_len - 5U] ^= 0x04U;
 
+    /* Partial/trailing HLA wire deserialization must reject cleanly without leaking */
+    uint8_t *code_buf = NULL;
+    size_t   code_len = 0U;
+    HEF_CHECK(hef_hla_serialize_code(&prog, &code_buf, &code_len, &err) == HEF_OK,
+              "serialize HLA code section");
+    uint8_t *code_trail = (uint8_t *)malloc(code_len + 4U);
+    HEF_CHECK(code_trail != NULL, "alloc trailing HLA buffer");
+    memcpy(code_trail, code_buf, code_len);
+    memset(code_trail + code_len, 0xAA, 4U);
+    hef_hla_prog_t bad_prog;
+    HEF_CHECK(hef_hla_deserialize_code(code_trail, code_len + 4U, &bad_prog, &err) != HEF_OK,
+              "HLA code with trailing bytes must be rejected without leaking");
+    free(code_trail);
+    free(code_buf);
+
     /* .self wrapper roundtrip on disk */
     char tmpdir[FCI_MAX_PATH];
     char hef_path[FCI_MAX_PATH];
