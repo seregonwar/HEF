@@ -203,6 +203,14 @@ hef_status_t hef_fpm_build(const hef_hla_prog_t *prog, hef_fpm_t *out, hef_err_t
                 if (hef_sdk_call_is_ui(in->imm)) {
                     ff->cap_mask |= HEF_CAP_UI;
                     out->mandatory_caps |= HEF_CAP_UI;
+                } else if (in->imm >= (int64_t)HEF_SDK_RES_COUNT &&
+                           in->imm <= (int64_t)HEF_SDK_RES_READ) {
+                    ff->cap_mask |= HEF_CAP_RESOURCES;
+                    out->mandatory_caps |= HEF_CAP_RESOURCES;
+                } else if (in->imm == (int64_t)HEF_SDK_KV_GET ||
+                           in->imm == (int64_t)HEF_SDK_KV_SET) {
+                    ff->cap_mask |= HEF_CAP_KV_STORE;
+                    out->mandatory_caps |= HEF_CAP_KV_STORE;
                 }
             }
 

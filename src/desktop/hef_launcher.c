@@ -158,7 +158,13 @@ static void show_cli_output_window(const char *path, const hef_container_t *cont
     snprintf(perf_line, sizeof(perf_line), "Cache: %s  |  Total: %.2f ms  |  Mode: %s",
              res->cache_hit ? "WARM HIT (FastCi CAS)" : "COLD VERIFIED & CACHED",
              (double)res->total_ns / 1e6,
-             res->used_vm ? "Canonical HLA VM" : "Native W^X ELF64");
+             res->used_vm
+                 ? "Canonical HLA VM"
+                 : (res->exe_format == HEF_EXE_MACHO64
+                        ? "Native W^X Mach-O64"
+                        : (res->exe_format == HEF_EXE_PE64
+                               ? "Native W^X PE32+"
+                               : "Native W^X ELF64")));
 
     hef_ui_input_t in;
     memset(&in, 0, sizeof(in));
@@ -212,7 +218,7 @@ static bool show_inspector_window(const char *path, const hef_container_t *cont,
     }
 
     hef_ui_fb_t fb;
-    if (hef_ui_fb_init(&fb, 860U, 520U, &err) != HEF_OK) {
+    if (hef_ui_fb_init(&fb, 860U, 580U, &err) != HEF_OK) {
         hef_ui_backend_destroy(&be);
         return false;
     }
@@ -226,7 +232,7 @@ static bool show_inspector_window(const char *path, const hef_container_t *cont,
     char hex[FCI_BLAKE3_HEX_LEN + 1U];
     fci_digest_to_hex(dig, hex);
 
-    char line_fmt[128], line_fpm[160], line_caps[160];
+    char line_fmt[128], line_fpm[160], line_caps[160], line_sig[160], line_res[192];
     snprintf(line_fmt, sizeof(line_fmt), "HEF v%u.%u (%s)  |  Sections: %u  |  %s",
              (unsigned)cont->format_major, (unsigned)cont->format_minor,
              cont->source_mode == HEF_HLA_MODE_SUPERSET ? "Superset -> Canonical" : "Classic Canonical",
@@ -234,12 +240,29 @@ static bool show_inspector_window(const char *path, const hef_container_t *cont,
     snprintf(line_fpm, sizeof(line_fpm), "Funcs: %u  |  Insts: %u  |  BBs: %u  |  Rodata: %u B",
              cont->fpm.func_count, cont->fpm.total_insts,
              cont->fpm.bb_boundary_count, cont->prog.rodata_len);
-    snprintf(line_caps, sizeof(line_caps), "Caps: %s%s%s%s (0x%llX)",
-             (cont->fpm.mandatory_caps & HEF_CAP_UI)       ? "UI " : "",
+    snprintf(line_caps, sizeof(line_caps), "Caps: %s%s%s%s%s%s(0x%llX)",
+             (cont->fpm.mandatory_caps & HEF_CAP_UI)         ? "UI " : "",
              (cont->fpm.optional_hw_caps & HEF_CAP_SIMD_F32) ? "SIMD-F32 " : "",
-             (cont->fpm.mandatory_caps & HEF_CAP_MEMORY)   ? "MEM " : "",
-             (cont->fpm.mandatory_caps & HEF_CAP_HOSTCALL) ? "SDK " : "",
+             (cont->fpm.mandatory_caps & HEF_CAP_MEMORY)     ? "MEM " : "",
+             (cont->fpm.mandatory_caps & HEF_CAP_HOSTCALL)   ? "SDK " : "",
+             (cont->fpm.mandatory_caps & HEF_CAP_RESOURCES)  ? "RES " : "",
+             (cont->fpm.mandatory_caps & HEF_CAP_KV_STORE)   ? "KV " : "",
              (unsigned long long)(cont->fpm.mandatory_caps | cont->fpm.optional_hw_caps));
+    if (cont->has_signature && cont->signature_valid) {
+        snprintf(line_sig, sizeof(line_sig), "ED25519 VERIFIED  |  Signer: %s  |  FP: %s",
+                 cont->sig_signer[0] ? cont->sig_signer : "valid", cont->sig_fingerprint);
+    } else {
+        snprintf(line_sig, sizeof(line_sig), "UNSIGNED CONTAINER (no Ed25519 signature section)");
+    }
+    if (cont->res_count > 0U && cont->res_entries != NULL) {
+        snprintf(line_res, sizeof(line_res), "HRES Bundle: %u item(s)  |  [0] %s (%llu B)",
+                 cont->res_count, cont->res_entries[0].name,
+                 (unsigned long long)cont->res_entries[0].size);
+    } else if (cont->resources_len > 0U) {
+        snprintf(line_res, sizeof(line_res), "Legacy slibz resources: %zu bytes", cont->resources_len);
+    } else {
+        snprintf(line_res, sizeof(line_res), "None (0 embedded resources)");
+    }
 
     hef_ui_input_t in;
     memset(&in, 0, sizeof(in));
@@ -256,33 +279,41 @@ static bool show_inspector_window(const char *path, const hef_container_t *cont,
         hef_ui_fb_text_z(&fb, 38, 34, "HEF EXECUTABLE INSPECTOR", 0x93C5FDU, 2);
         hef_ui_fb_text_z(&fb, 38, 60, cont->app_id[0] ? cont->app_id : path, 0xFFFFFFU, 2);
 
-        hef_ui_fb_rect(&fb, 20, 104, 820, 340, 0x111827U, 10);
-        hef_ui_fb_rect(&fb, 20, 104, 820, 340, 0x334155U, 10 | HEF_UI_STYLE_OUTLINE);
+        hef_ui_fb_rect(&fb, 20, 104, 820, 404, 0x111827U, 10);
+        hef_ui_fb_rect(&fb, 20, 104, 820, 404, 0x334155U, 10 | HEF_UI_STYLE_OUTLINE);
 
-        hef_ui_fb_text_z(&fb, 38, 124, "VERIFIED BLAKE3-256:", 0x34D399U, 2);
-        hef_ui_fb_text_z(&fb, 38, 150, hex, 0xE2E8F0U, 2);
+        hef_ui_fb_text_z(&fb, 38, 122, "VERIFIED BLAKE3-256:", 0x34D399U, 2);
+        hef_ui_fb_text_z(&fb, 38, 146, hex, 0xE2E8F0U, 2);
 
-        hef_ui_fb_text_z(&fb, 38, 190, "FORMAT:", 0x38BDF8U, 2);
-        hef_ui_fb_text_z(&fb, 38, 214, line_fmt, 0xE2E8F0U, 2);
+        hef_ui_fb_text_z(&fb, 38, 180, "CODE SIGNATURE:",
+                         cont->signature_valid ? 0x34D399U : 0xFBBF24U, 2);
+        hef_ui_fb_text_z(&fb, 38, 204, line_sig,
+                         cont->signature_valid ? 0x6EE7B7U : 0xFDE68AU, 2);
 
-        hef_ui_fb_text_z(&fb, 38, 254, "FAST PATH MAP:", 0x38BDF8U, 2);
-        hef_ui_fb_text_z(&fb, 38, 278, line_fpm, 0xE2E8F0U, 2);
+        hef_ui_fb_text_z(&fb, 38, 238, "FORMAT:", 0x38BDF8U, 2);
+        hef_ui_fb_text_z(&fb, 38, 262, line_fmt, 0xE2E8F0U, 2);
 
-        hef_ui_fb_text_z(&fb, 38, 318, "CAPABILITIES & POLICY:", 0x38BDF8U, 2);
-        hef_ui_fb_text_z(&fb, 38, 342, line_caps, 0xFDE68AU, 2);
-        hef_ui_fb_text_z(&fb, 38, 372, cont->security_policy, 0x94A3B8U, 2);
+        hef_ui_fb_text_z(&fb, 38, 296, "FAST PATH MAP:", 0x38BDF8U, 2);
+        hef_ui_fb_text_z(&fb, 38, 320, line_fpm, 0xE2E8F0U, 2);
 
-        hef_ui_fb_text_z(&fb, 38, 408, "PATH:", 0x94A3B8U, 1);
-        hef_ui_fb_text_z(&fb, 76, 408, path, 0xCBD5E1U, 1);
+        hef_ui_fb_text_z(&fb, 38, 354, "EMBEDDED RESOURCES:", 0x38BDF8U, 2);
+        hef_ui_fb_text_z(&fb, 38, 378, line_res, 0xE2E8F0U, 2);
 
-        bool hover_run = (in.mouse_x >= 520 && in.mouse_x <= 680 && in.mouse_y >= 460 && in.mouse_y <= 500);
-        bool hover_cls = (in.mouse_x >= 700 && in.mouse_x <= 840 && in.mouse_y >= 460 && in.mouse_y <= 500);
+        hef_ui_fb_text_z(&fb, 38, 412, "CAPABILITIES & POLICY:", 0x38BDF8U, 2);
+        hef_ui_fb_text_z(&fb, 38, 436, line_caps, 0xFDE68AU, 2);
+        hef_ui_fb_text_z(&fb, 38, 464, cont->security_policy, 0x94A3B8U, 2);
 
-        hef_ui_fb_rect(&fb, 520, 460, 160, 40, hover_run ? 0x10B981U : 0x059669U, 8);
-        hef_ui_fb_text_z(&fb, 548, 474, "RUN APP", 0xFFFFFFU, 2);
+        hef_ui_fb_text_z(&fb, 38, 490, "PATH:", 0x94A3B8U, 1);
+        hef_ui_fb_text_z(&fb, 76, 490, path, 0xCBD5E1U, 1);
 
-        hef_ui_fb_rect(&fb, 700, 460, 140, 40, hover_cls ? 0x475569U : 0x334155U, 8);
-        hef_ui_fb_text_z(&fb, 740, 474, "CLOSE", 0xFFFFFFU, 2);
+        bool hover_run = (in.mouse_x >= 520 && in.mouse_x <= 680 && in.mouse_y >= 522 && in.mouse_y <= 562);
+        bool hover_cls = (in.mouse_x >= 700 && in.mouse_x <= 840 && in.mouse_y >= 522 && in.mouse_y <= 562);
+
+        hef_ui_fb_rect(&fb, 520, 522, 160, 40, hover_run ? 0x10B981U : 0x059669U, 8);
+        hef_ui_fb_text_z(&fb, 548, 536, "RUN APP", 0xFFFFFFU, 2);
+
+        hef_ui_fb_rect(&fb, 700, 522, 140, 40, hover_cls ? 0x475569U : 0x334155U, 8);
+        hef_ui_fb_text_z(&fb, 740, 536, "CLOSE", 0xFFFFFFU, 2);
 
         if (hover_run && in.mouse_clicked) {
             run_requested = true;
@@ -304,12 +335,19 @@ static bool show_inspector_window(const char *path, const hef_container_t *cont,
 static int run_launcher(int argc, char **argv) {
     const char *file_path       = NULL;
     const char *cache_override  = NULL;
+    const char *pubkey_path     = NULL;
     bool        inspect_only    = false;
+    bool        require_sig     = false;
     uint32_t    headless_frames = 0U;
 
     for (int i = 1; i < argc; ++i) {
         if (strcmp(argv[i], "--inspect") == 0) {
             inspect_only = true;
+        } else if (strcmp(argv[i], "--require-sig") == 0) {
+            require_sig = true;
+        } else if (strcmp(argv[i], "--pubkey") == 0 && i + 1 < argc) {
+            pubkey_path = argv[++i];
+            require_sig = true;
         } else if (strcmp(argv[i], "--cache") == 0 && i + 1 < argc) {
             cache_override = argv[++i];
         } else if (strcmp(argv[i], "--headless-frames") == 0 && i + 1 < argc) {
@@ -406,6 +444,16 @@ static int run_launcher(int argc, char **argv) {
     ropts.profile         = HEF_PROFILE_SIMD;
     ropts.capture_output  = !has_ui;
     ropts.headless_frames = headless_frames;
+    ropts.require_sig     = require_sig;
+    if (pubkey_path != NULL) {
+        if (hef_key_load_hex(pubkey_path, ropts.expected_pubkey,
+                             sizeof(ropts.expected_pubkey), &err) != HEF_OK) {
+            hef_container_free(&cont);
+            show_error_window(file_path, "INVALID TRUSTED PUBLIC KEY", err.msg, headless_frames);
+            return 1;
+        }
+        ropts.has_expected_pubkey = true;
+    }
 
     hef_run_result_t rres;
     st = hef_runtime_run_file(file_path, &ropts, &rres, &err);

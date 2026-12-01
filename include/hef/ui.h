@@ -31,7 +31,9 @@ typedef enum {
     HEF_UI_HOST_CACHE     = 1,
     HEF_UI_HOST_BLAKE3    = 2,
     HEF_UI_HOST_APP_ID    = 3,
-    HEF_UI_HOST_RUNTIME   = 4
+    HEF_UI_HOST_RUNTIME   = 4,
+    HEF_UI_HOST_SIGNATURE = 5,
+    HEF_UI_HOST_RESOURCE0 = 6
 } hef_ui_host_field_t;
 
 /* Host info query IDs for HEF_SDK_HOST_INFO */
@@ -66,6 +68,8 @@ typedef struct {
     char    blake3_short[32];
     char    app_id[HEF_MAX_APP_ID];
     char    runtime_label[96];
+    char    sig_label[96];
+    char    res0_label[96];
     int64_t os_id;
     int64_t isa_id;
     int64_t cache_hit;

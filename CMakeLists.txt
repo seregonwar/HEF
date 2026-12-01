@@ -2,7 +2,7 @@
 # Copyright (c) 2026 Seregon.
 # SPDX-License-Identifier: GPL-3.0-only
 cmake_minimum_required(VERSION 3.18)
-project(HEF VERSION 0.1.0 LANGUAGES C)
+project(HEF VERSION 0.2.0 LANGUAGES C)
 
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
@@ -98,6 +98,7 @@ endif()
 # ---- HEF Core Static Library ----
 set(HEF_LIB_SOURCES
   src/core/asm_ref.c
+  src/core/hef_crypto.c
   src/hla/hla_ir.c
   src/hla/hla_asm.c
   src/hla/hla_canon.c
@@ -107,6 +108,8 @@ set(HEF_LIB_SOURCES
   src/format/hef_container.c
   src/format/self_wrapper.c
   src/backend/elf64_emit.c
+  src/backend/macho64_emit.c
+  src/backend/pe64_emit.c
   src/backend/backend_x86_64.c
   src/backend/backend_aarch64.c
   src/runtime/hef_cache.c
@@ -150,6 +153,9 @@ endif()
 add_library(hef_core STATIC ${HEF_LIB_SOURCES} ${HEF_DESKTOP_SOURCES} ${HEF_ASM_SOURCES})
 target_include_directories(hef_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include ${HEF_DESKTOP_INCLUDES})
 target_link_libraries(hef_core PUBLIC fastci_core slz fastci_sjson ${HEF_DESKTOP_LIBS})
+if(WIN32)
+  target_link_libraries(hef_core PUBLIC bcrypt)
+endif()
 if(HEF_DESKTOP_DEFS)
   target_compile_definitions(hef_core PUBLIC ${HEF_DESKTOP_DEFS})
 endif()

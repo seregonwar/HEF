@@ -43,8 +43,16 @@ Immediately following the 64-byte header is an array of `section_count` descript
 | `2` | `FAST_PATH_MAP` | Binary (`FPM1`) | Pre-indexed function table, basic-block boundary count, call-graph edge count, per-function instruction class histogram, startup priority, structural fold-32 checksum |
 | `3` | `HLA_CODE` | Binary (LZ4) | Canonical HLA bytecode (`hef_hla_func_t` metadata + `hef_hla_inst_t` instruction streams, verified strictly before emission and on load) |
 | `4` | `RODATA` | Binary (LZ4) | Immutable string/constant pool referenced by `HLA_OP_LOAD_RODATA` |
-| `5` | `RESOURCES` | Binary (LZ4) | Optional embedded application assets (`--resources <file>`) |
-| `6` | `SIGNATURE` | Binary | Optional detached cryptographic metadata envelope |
+| `5` | `RESOURCES` | Binary (LZ4) | Indexed **`HRES`** embedded resource bundle (`--resource [NAME=]PATH`), with per-entry name, size, offset, and CRC32C integrity check |
+| `7` | `SIGNATURE` | Binary (`HSG1`) | Pure-C11 **RFC 8032 Ed25519** signature envelope (`magic="HSG1"`, `alg=1`, 32-byte `pubkey`, 64-byte `sig`, signer UTF-8 label) signing `SHA-256("HEF-ED25519-V1" \|\| BLAKE3(non-signature payload))` |
+
+### 1.4 Indexed Embedded Resources (`HRES`)
+
+When one or more `--resource [NAME=]PATH` arguments are supplied to `hef compile`, HEF packs an `HRES` directory (magic `"HRES"`, version `1`, entry count, table of `(name, offset, size, crc32c)`, followed by concatenated asset bytes) and compresses the section with `slibz` LZ4. On decode, every entry's bounds and CRC32C checksum are verified before exposing the bundle to SDK ABI v1.2 (`hef_res_count`, `hef_res_size`, `hef_res_read`).
+
+### 1.5 Ed25519 Code Signing (`HSG1`)
+
+`hef sign` (or `hef compile --sign-key`) appends a `HEF_SEC_SIGNATURE` (`7`) section and recomputes container header digests. `hef_container_decode` automatically verifies the signature whenever present and fails closed with `HEF_ERR_SIG` if invalid. Passing `--require-sig` (and optionally `--pubkey <file.pub>`) to `hef verify`, `hef run`, or `hef-launcher` enforces cryptographic trust before execution.
 
 ---
 
@@ -105,12 +113,21 @@ cache_key = BLAKE3-256(
 )
 ```
 
-### 4.2 Strict W^X ELF64 Emission
+### 4.2 Strict W^X Native Emission (Linux ELF64, macOS Mach-O 64-bit & Windows PE32+)
 
-Native backends (`src/backend/backend_x86_64.c`, `src/backend/backend_aarch64.c`) emit standalone static Linux ELF64 executables via `src/backend/elf64_emit.c`:
+Native backends (`src/backend/backend_x86_64.c`, `src/backend/backend_aarch64.c`) emit standalone static executables with strict W^X enforcement across all three desktop operating systems:
 
-- **Segment 0 (`PT_LOAD`, `PF_R | PF_X`)**: Page-aligned read+execute code segment (never writable).
-- **Segment 1 (`PT_LOAD`, `PF_R`)**: Page-aligned read-only `.rodata` segment (never writable, never executable).
-- **Segment 2 (`PT_GNU_STACK`, `PF_R | PF_W`)**: Explicitly non-executable stack (`PF_X` cleared).
+- **Linux ELF64 (`src/backend/elf64_emit.c`)**:
+  - **Segment 0 (`PT_LOAD`, `PF_R | PF_X`)**: Page-aligned read+execute code + `.rodata` segment (never writable).
+  - **Segment 1 (`PT_LOAD`, `PF_R | PF_W`)**: Page-aligned zero-initialized scratch memory (never executable).
+  - **Segment 2 (`PT_GNU_STACK`, `PF_R | PF_W`)**: Explicitly non-executable stack (`PF_X` cleared).
+- **macOS Apple Silicon Mach-O 64-bit (`src/backend/macho64_emit.c`)**:
+  - `MH_MAGIC_64` / `CPU_TYPE_ARM64` / `MH_EXECUTE` / `MH_PIE | MH_NOUNDEFS` with 16 KiB page alignment.
+  - **`__PAGEZERO`** (`prot=0`), **`__TEXT`** (`R|X`, never writable), **`__DATA`** (`R|W`, never executable), **`__LINKEDIT`** (`R`), `LC_MAIN`, `LC_LOAD_DYLINKER` (`/usr/lib/dyld`), `LC_LOAD_DYLIB` (`/usr/lib/libSystem.B.dylib`).
+  - **Embedded Ad-Hoc `LC_CODE_SIGNATURE`**: Deterministic SHA-256 `CodeDirectory` v`0x20400` SuperBlob accepted natively by Apple's kernel and `codesign --verify --strict` without shelling out to external tools.
+- **Windows x64 PE32+ (`src/backend/pe64_emit.c`)**:
+  - 100% RIP-relative position-independent PE32+ console executable (`Subsystem = WINDOWS_CUI`, `DllCharacteristics = HIGH_ENTROPY_VA | DYNAMIC_BASE | NX_COMPAT`).
+  - **`.text`** (`R|X`, never writable), **`.rdata`** (`R` only, containing the `KERNEL32.dll` IAT covered by `DataDirectory[12]`, Import Directory, ILT, Hint/Name table, and program `.rodata`), **`.data`** (`R|W`, uninitialized scratch memory, never executable).
+  - Minimal 5-function `KERNEL32.dll` IAT (`ExitProcess`, `GetStdHandle`, `WriteFile`, `QueryPerformanceCounter`, `QueryPerformanceFrequency`) with zero external CRT or linker dependency.
 
-At runtime, no RWX pages are ever mapped; generated native binaries are written atomically (`0700`) and verified against their recorded `native_blake3` before execution.
+At runtime, no RWX pages are ever mapped; generated native binaries (`bin/<key>.elf` on Linux, `bin/<key>.macho` on macOS, `bin/<key>.exe` on Windows) are written atomically and verified against their recorded `native_blake3` before execution.

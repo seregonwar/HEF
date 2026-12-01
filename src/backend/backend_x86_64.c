@@ -22,11 +22,14 @@
 #include <string.h>
 
 typedef enum {
-    X64_FIX_BRANCH   = 1, /* rel32 to (func_idx, inst_idx) */
-    X64_FIX_CALL     = 2, /* rel32 to function entry */
-    X64_FIX_STUB     = 3, /* rel32 to runtime stub id */
-    X64_FIX_RODATA64 = 4, /* imm64 = rodata_vaddr */
-    X64_FIX_DATA64   = 5  /* imm64 = data_vaddr */
+    X64_FIX_BRANCH     = 1, /* rel32 to (func_idx, inst_idx) */
+    X64_FIX_CALL       = 2, /* rel32 to function entry */
+    X64_FIX_STUB       = 3, /* rel32 to runtime stub id */
+    X64_FIX_RODATA64   = 4, /* imm64 = rodata_vaddr (ELF64) */
+    X64_FIX_DATA64     = 5, /* imm64 = data_vaddr   (ELF64) */
+    X64_FIX_RIP_RODATA = 6, /* RIP-rel32 to rodata_rva (PE64) */
+    X64_FIX_RIP_DATA   = 7, /* RIP-rel32 to data_rva   (PE64) */
+    X64_FIX_RIP_IAT    = 8  /* RIP-rel32 to KERNEL32 IAT slot (PE64) */
 } x64_fix_kind_t;
 
 typedef enum {
@@ -192,6 +195,12 @@ static void x_jmp_stub(x64_emit_t *e, x64_stub_id_t stub) {
     x_u32(e, 0U);
 }
 
+static void x_call_iat(x64_emit_t *e, hef_pe64_iat_slot_t slot) {
+    x_b2(e, 0xFFU, 0x15U); /* call qword ptr [rip + rel32] */
+    x_add_fix(e, X64_FIX_RIP_IAT, e->len, 0U, (uint32_t)slot);
+    x_u32(e, 0U);
+}
+
 /* Scratch bounds helper: rax = (rax + imm) safely clamped within [0, 65536 - access_bytes] */
 static void x_emit_scratch_addr(x64_emit_t *e, int64_t imm, uint32_t access_bytes) {
     if (imm != 0) {
@@ -324,14 +333,151 @@ static void x_emit_runtime_stubs(x64_emit_t *e, size_t stub_offs[X64_STUB_COUNT]
     x_b1(e, 0xC3U);
 }
 
-hef_status_t hef_backend_emit_x86_64(const hef_hla_prog_t *prog,
-                                     const hef_fpm_t *fpm,
-                                     hef_opt_profile_t profile,
-                                     hef_native_artifact_t *out,
-                                     hef_err_t *err) {
+/* Emit Windows x64 PE32+ runtime stubs calling KERNEL32.dll via RIP-relative IAT (strict W^X).
+ * Preserves rbp, r14 (scratch), r15 (rodata) across all Win64 ABI calls (all non-volatile). */
+static void x_emit_runtime_stubs_pe64(x64_emit_t *e, size_t stub_offs[X64_STUB_COUNT]) {
+    /* STUB_TRAP_DIV0: ExitProcess(136) */
+    stub_offs[X64_STUB_TRAP_DIV0] = e->len;
+    x_b4(e, 0x48U, 0x83U, 0xE4U, 0xF0U);                 /* and rsp, -16 */
+    x_b4(e, 0x48U, 0x83U, 0xECU, 0x20U);                 /* sub rsp, 32 (shadow) */
+    x_b1(e, 0xB9U); x_u32(e, (uint32_t)HEF_TRAP_DIV_ZERO); /* mov ecx, 136 */
+    x_call_iat(e, HEF_PE64_IAT_EXIT_PROCESS);
+    x_b2(e, 0x0FU, 0x0BU);                               /* ud2 */
+
+    /* STUB_EXIT(rdi=code): ExitProcess(code & 0xFF) for cross-OS exit parity */
+    stub_offs[X64_STUB_EXIT] = e->len;
+    x_b4(e, 0x48U, 0x83U, 0xE4U, 0xF0U);                 /* and rsp, -16 */
+    x_b4(e, 0x48U, 0x83U, 0xECU, 0x20U);                 /* sub rsp, 32 */
+    x_b4(e, 0x40U, 0x0FU, 0xB6U, 0xCFU);                 /* movzx ecx, dil */
+    x_call_iat(e, HEF_PE64_IAT_EXIT_PROCESS);
+    x_b2(e, 0x0FU, 0x0BU);                               /* ud2 */
+
+    /* STUB_MEM_SIZE(): return HEF_SCRATCH_MEM_BYTES */
+    stub_offs[X64_STUB_MEM_SIZE] = e->len;
+    x_b1(e, 0xB8U); x_u32(e, (uint32_t)HEF_SCRATCH_MEM_BYTES);
+    x_b1(e, 0xC3U);
+
+    /* STUB_WRITE(rdi=buf, rsi=len): GetStdHandle(-11) + WriteFile(h, buf, len, &written, NULL)
+     * On entry rsp % 16 == 8 -> sub rsp, 56 gives rsp % 16 == 0! */
+    stub_offs[X64_STUB_WRITE] = e->len;
+    x_b4(e, 0x48U, 0x83U, 0xECU, 0x38U);                 /* sub rsp, 56 */
+    x_b4(e, 0xC7U, 0x44U, 0x24U, 0x28U); x_u32(e, 0U);   /* mov dword [rsp+40], 0 */
+    x_b1(e, 0xB9U); x_u32(e, 0xFFFFFFF5U);               /* mov ecx, STD_OUTPUT_HANDLE (-11) */
+    x_call_iat(e, HEF_PE64_IAT_GET_STD_HANDLE);
+    x_b3(e, 0x48U, 0x89U, 0xC1U);                        /* mov rcx, rax (hFile) */
+    x_b3(e, 0x48U, 0x89U, 0xFAU);                        /* mov rdx, rdi (lpBuffer; Win64 non-vol) */
+    x_b3(e, 0x41U, 0x89U, 0xF0U);                        /* mov r8d, esi (nBytes; Win64 non-vol) */
+    x_b4(e, 0x4CU, 0x8DU, 0x4CU, 0x24U); x_b1(e, 0x28U); /* lea r9, [rsp+40] (&written) */
+    x_b4(e, 0x48U, 0xC7U, 0x44U, 0x24U); x_b1(e, 0x20U); x_u32(e, 0U); /* mov qword [rsp+32], 0 */
+    x_call_iat(e, HEF_PE64_IAT_WRITE_FILE);
+    x_b4(e, 0x8BU, 0x44U, 0x24U, 0x28U);                 /* mov eax, dword [rsp+40] */
+    x_b4(e, 0x48U, 0x83U, 0xC4U, 0x38U);                 /* add rsp, 56 */
+    x_b1(e, 0xC3U);
+
+    /* STUB_PRINT_STR(rdi=ro_off, rsi=len): write(stdout, r15 + rdi, rsi) */
+    stub_offs[X64_STUB_PRINT_STR] = e->len;
+    x_b4(e, 0x49U, 0x8DU, 0x3CU, 0x3FU);                 /* lea rdi, [r15 + rdi] */
+    x_jmp_stub(e, X64_STUB_WRITE);
+
+    /* STUB_CLOCK_NS(): (QueryPerformanceCounter * 1e9) / QueryPerformanceFrequency */
+    stub_offs[X64_STUB_CLOCK_NS] = e->len;
+    x_b4(e, 0x48U, 0x83U, 0xECU, 0x38U);                 /* sub rsp, 56 */
+    x_b4(e, 0x48U, 0x8DU, 0x4CU, 0x24U); x_b1(e, 0x20U); /* lea rcx, [rsp+32] (&ctr) */
+    x_call_iat(e, HEF_PE64_IAT_QPC);
+    x_b4(e, 0x48U, 0x8DU, 0x4CU, 0x24U); x_b1(e, 0x28U); /* lea rcx, [rsp+40] (&freq) */
+    x_call_iat(e, HEF_PE64_IAT_QPF);
+    x_b4(e, 0x48U, 0x8BU, 0x44U, 0x24U); x_b1(e, 0x20U); /* mov rax, [rsp+32] */
+    x_b4(e, 0x4CU, 0x8BU, 0x44U, 0x24U); x_b1(e, 0x28U); /* mov r8,  [rsp+40] */
+    x_b3(e, 0x4DU, 0x85U, 0xC0U);                        /* test r8, r8 */
+    size_t qpf_ok = e->len;
+    x_b2(e, 0x75U, 0x00U);                               /* jnz ok */
+    x_b2(e, 0x41U, 0xB8U); x_u32(e, 1U);                 /* mov r8d, 1 */
+    e->buf[qpf_ok + 1U] = (uint8_t)(e->len - (qpf_ok + 2U));
+    x_b1(e, 0xB9U); x_u32(e, 1000000000U);               /* mov ecx, 1000000000 */
+    x_b3(e, 0x48U, 0xF7U, 0xE1U);                        /* mul rcx (rdx:rax = ctr * 1e9) */
+    x_b3(e, 0x49U, 0xF7U, 0xF0U);                        /* div r8  (rax = ns) */
+    x_b4(e, 0x48U, 0x83U, 0xC4U, 0x38U);                 /* add rsp, 56 */
+    x_b1(e, 0xC3U);
+
+    /* STUB_PRINT_U64(rdi=val): format unsigned decimal + '\n' and write via STUB_WRITE */
+    stub_offs[X64_STUB_PRINT_U64] = e->len;
+    x_b4(e, 0x48U, 0x83U, 0xECU, 0x28U);                 /* sub rsp, 40 (rsp % 16 == 0) */
+    x_b4(e, 0x48U, 0x8DU, 0x74U, 0x24U); x_b1(e, 0x20U); /* lea rsi, [rsp+32] */
+    x_b3(e, 0x49U, 0x89U, 0xF0U);                        /* mov r8, rsi */
+    x_b4(e, 0x48U, 0x83U, 0xEEU, 0x01U);                 /* sub rsi, 1 */
+    x_b3(e, 0xC6U, 0x06U, 0x0AU);                        /* mov byte [rsi], '\n' */
+    x_b3(e, 0x48U, 0x89U, 0xF8U);                        /* mov rax, rdi */
+    x_b2(e, 0x41U, 0xB9U); x_u32(e, 10U);                /* mov r9d, 10 */
+    size_t u64_loop = e->len;
+    x_b2(e, 0x31U, 0xD2U);                               /* xor edx, edx */
+    x_b3(e, 0x49U, 0xF7U, 0xF1U);                        /* div r9 */
+    x_b3(e, 0x80U, 0xC2U, 0x30U);                        /* add dl, '0' */
+    x_b4(e, 0x48U, 0x83U, 0xEEU, 0x01U);                 /* sub rsi, 1 */
+    x_b2(e, 0x88U, 0x16U);                               /* mov [rsi], dl */
+    x_b3(e, 0x48U, 0x85U, 0xC0U);                        /* test rax, rax */
+    int32_t u64_rel = (int32_t)u64_loop - (int32_t)(e->len + 2U);
+    x_b2(e, 0x75U, (uint8_t)(u64_rel & 0xFF));           /* jnz u64_loop */
+    x_b3(e, 0x48U, 0x89U, 0xF7U);                        /* mov rdi, rsi (buf) */
+    x_b3(e, 0x4CU, 0x89U, 0xC2U);                        /* mov rdx, r8 */
+    x_b3(e, 0x48U, 0x29U, 0xF2U);                        /* sub rdx, rsi (len) */
+    x_b3(e, 0x48U, 0x89U, 0xD6U);                        /* mov rsi, rdx */
+    x_call_stub(e, X64_STUB_WRITE);
+    x_b4(e, 0x48U, 0x83U, 0xC4U, 0x28U);                 /* add rsp, 40 */
+    x_b1(e, 0xC3U);
+
+    /* STUB_PRINT_I64(rdi=val): format signed decimal + '\n' (handles INT64_MIN safely) */
+    stub_offs[X64_STUB_PRINT_I64] = e->len;
+    x_b4(e, 0x48U, 0x83U, 0xECU, 0x28U);                 /* sub rsp, 40 (rsp % 16 == 0) */
+    x_b4(e, 0x48U, 0x8DU, 0x74U, 0x24U); x_b1(e, 0x20U); /* lea rsi, [rsp+32] */
+    x_b3(e, 0x49U, 0x89U, 0xF0U);                        /* mov r8, rsi */
+    x_b4(e, 0x48U, 0x83U, 0xEEU, 0x01U);                 /* sub rsi, 1 */
+    x_b3(e, 0xC6U, 0x06U, 0x0AU);                        /* mov byte [rsi], '\n' */
+    x_b3(e, 0x48U, 0x89U, 0xF8U);                        /* mov rax, rdi */
+    x_b3(e, 0x45U, 0x31U, 0xD2U);                        /* xor r10d, r10d */
+    x_b3(e, 0x48U, 0x85U, 0xC0U);                        /* test rax, rax */
+    size_t jns_pos = e->len;
+    x_b2(e, 0x79U, 0x00U);                               /* jns positive */
+    x_b3(e, 0x48U, 0xF7U, 0xD8U);                        /* neg rax */
+    x_b2(e, 0x41U, 0xBAU); x_u32(e, 1U);                 /* mov r10d, 1 */
+    e->buf[jns_pos + 1U] = (uint8_t)(e->len - (jns_pos + 2U));
+    x_b2(e, 0x41U, 0xB9U); x_u32(e, 10U);                /* mov r9d, 10 */
+    size_t i64_loop = e->len;
+    x_b2(e, 0x31U, 0xD2U);                               /* xor edx, edx */
+    x_b3(e, 0x49U, 0xF7U, 0xF1U);                        /* div r9 */
+    x_b3(e, 0x80U, 0xC2U, 0x30U);                        /* add dl, '0' */
+    x_b4(e, 0x48U, 0x83U, 0xEEU, 0x01U);                 /* sub rsi, 1 */
+    x_b2(e, 0x88U, 0x16U);                               /* mov [rsi], dl */
+    x_b3(e, 0x48U, 0x85U, 0xC0U);                        /* test rax, rax */
+    int32_t i64_rel = (int32_t)i64_loop - (int32_t)(e->len + 2U);
+    x_b2(e, 0x75U, (uint8_t)(i64_rel & 0xFF));           /* jnz i64_loop */
+    x_b3(e, 0x45U, 0x85U, 0xD2U);                        /* test r10d, r10d */
+    size_t jz_pos = e->len;
+    x_b2(e, 0x74U, 0x00U);                               /* jz emit_write */
+    x_b4(e, 0x48U, 0x83U, 0xEEU, 0x01U);                 /* sub rsi, 1 */
+    x_b3(e, 0xC6U, 0x06U, 0x2DU);                        /* mov byte [rsi], '-' */
+    e->buf[jz_pos + 1U] = (uint8_t)(e->len - (jz_pos + 2U));
+    x_b3(e, 0x48U, 0x89U, 0xF7U);                        /* mov rdi, rsi (buf) */
+    x_b3(e, 0x4CU, 0x89U, 0xC2U);                        /* mov rdx, r8 */
+    x_b3(e, 0x48U, 0x29U, 0xF2U);                        /* sub rdx, rsi (len) */
+    x_b3(e, 0x48U, 0x89U, 0xD6U);                        /* mov rsi, rdx */
+    x_call_stub(e, X64_STUB_WRITE);
+    x_b4(e, 0x48U, 0x83U, 0xC4U, 0x28U);                 /* add rsp, 40 */
+    x_b1(e, 0xC3U);
+}
+
+hef_status_t hef_backend_emit_x86_64_ex(const hef_hla_prog_t *prog,
+                                        const hef_fpm_t *fpm,
+                                        hef_opt_profile_t profile,
+                                        hef_exe_format_t exe_format,
+                                        hef_native_artifact_t *out,
+                                        hef_err_t *err) {
     (void)fpm;
     if (prog == NULL || out == NULL) {
-        return hef_err_set(err, HEF_ERR_INVAL, "NULL argument to hef_backend_emit_x86_64");
+        return hef_err_set(err, HEF_ERR_INVAL, "NULL argument to hef_backend_emit_x86_64_ex");
+    }
+    if (exe_format != HEF_EXE_ELF64 && exe_format != HEF_EXE_PE64) {
+        return hef_err_set(err, HEF_ERR_UNSUP,
+                           "x86-64 backend supports ELF64 and PE32+ only");
     }
     memset(out, 0, sizeof(*out));
     uint64_t t0 = fci_now_ns();
@@ -363,16 +509,28 @@ hef_status_t hef_backend_emit_x86_64(const hef_hla_prog_t *prog,
 
     /* _start at code offset 0 */
     size_t entry_off = em.len;
-    /* movabs r14, data_vaddr */
-    x_b2(&em, 0x49U, 0xBEU);
-    x_add_fix(&em, X64_FIX_DATA64, em.len, 0U, 0U);
-    x_u64(&em, 0ULL);
-    /* movabs r15, rodata_vaddr */
-    x_b2(&em, 0x49U, 0xBFU);
-    x_add_fix(&em, X64_FIX_RODATA64, em.len, 0U, 0U);
-    x_u64(&em, 0ULL);
-    /* and rsp, -16 */
-    x_b4(&em, 0x48U, 0x83U, 0xE4U, 0xF0U);
+    if (exe_format == HEF_EXE_PE64) {
+        /* 100% RIP-relative PIC setup for Windows ASLR (DYNAMIC_BASE | HIGH_ENTROPY_VA) */
+        x_b3(&em, 0x4CU, 0x8DU, 0x35U); /* lea r14, [rip + disp32] (.data scratch) */
+        x_add_fix(&em, X64_FIX_RIP_DATA, em.len, 0U, 0U);
+        x_u32(&em, 0U);
+        x_b3(&em, 0x4CU, 0x8DU, 0x3DU); /* lea r15, [rip + disp32] (.rdata rodata) */
+        x_add_fix(&em, X64_FIX_RIP_RODATA, em.len, 0U, 0U);
+        x_u32(&em, 0U);
+        x_b4(&em, 0x48U, 0x83U, 0xE4U, 0xF0U); /* and rsp, -16 */
+        x_b4(&em, 0x48U, 0x83U, 0xECU, 0x20U); /* sub rsp, 32 */
+    } else {
+        /* movabs r14, data_vaddr */
+        x_b2(&em, 0x49U, 0xBEU);
+        x_add_fix(&em, X64_FIX_DATA64, em.len, 0U, 0U);
+        x_u64(&em, 0ULL);
+        /* movabs r15, rodata_vaddr */
+        x_b2(&em, 0x49U, 0xBFU);
+        x_add_fix(&em, X64_FIX_RODATA64, em.len, 0U, 0U);
+        x_u64(&em, 0ULL);
+        /* and rsp, -16 */
+        x_b4(&em, 0x48U, 0x83U, 0xE4U, 0xF0U);
+    }
     /* Zero initial args rdi..r9 */
     x_b2(&em, 0x31U, 0xFFU);        /* xor edi, edi */
     x_b2(&em, 0x31U, 0xF6U);        /* xor esi, esi */
@@ -384,12 +542,16 @@ hef_status_t hef_backend_emit_x86_64(const hef_hla_prog_t *prog,
     x_b1(&em, 0xE8U);
     x_add_fix(&em, X64_FIX_CALL, em.len, 0U, prog->entry_func);
     x_u32(&em, 0U);
-    /* mov rdi, rax; exit_group(rdi) */
+    /* mov rdi, rax; exit(rdi) */
     x_b3(&em, 0x48U, 0x89U, 0xC7U);
     x_jmp_stub(&em, X64_STUB_EXIT);
 
     /* Runtime stubs */
-    x_emit_runtime_stubs(&em, stub_offs);
+    if (exe_format == HEF_EXE_PE64) {
+        x_emit_runtime_stubs_pe64(&em, stub_offs);
+    } else {
+        x_emit_runtime_stubs(&em, stub_offs);
+    }
 
     static const uint8_t k_arg_regs[6] = { X_RDI, X_RSI, X_RDX, X_RCX, X_R8, X_R9 };
     uint32_t translated = 0U;
@@ -766,11 +928,23 @@ hef_status_t hef_backend_emit_x86_64(const hef_hla_prog_t *prog,
         return hef_err_set(err, HEF_ERR_NOMEM, "OOM during x86-64 code generation");
     }
 
-    /* Compute final virtual addresses now that code_len is exact */
-    uint64_t code_vaddr   = hef_elf64_code_vaddr();
-    uint64_t rodata_vaddr = hef_elf64_align_up(code_vaddr + (uint64_t)em.len, 16ULL);
-    uint64_t seg0_end     = rodata_vaddr + (uint64_t)prog->rodata_len;
-    uint64_t data_vaddr   = hef_elf64_align_up(seg0_end, HEF_ELF_PAGE_SIZE);
+    /* Compute final virtual addresses / RVAs now that code_len is exact */
+    uint64_t rodata_vaddr = 0ULL;
+    uint64_t data_vaddr   = 0ULL;
+    uint64_t pe_rdata_rva = 0ULL;
+
+    if (exe_format == HEF_EXE_PE64) {
+        pe_rdata_rva = hef_elf64_align_up((uint64_t)HEF_PE64_TEXT_RVA + (uint64_t)em.len,
+                                          HEF_PE64_SECT_ALIGN);
+        rodata_vaddr = pe_rdata_rva + (uint64_t)HEF_PE64_IMPORT_META_SIZE;
+        uint64_t rdata_vsize = (uint64_t)HEF_PE64_IMPORT_META_SIZE + (uint64_t)prog->rodata_len;
+        data_vaddr   = hef_elf64_align_up(pe_rdata_rva + rdata_vsize, HEF_PE64_SECT_ALIGN);
+    } else {
+        uint64_t code_vaddr = hef_elf64_code_vaddr();
+        rodata_vaddr = hef_elf64_align_up(code_vaddr + (uint64_t)em.len, 16ULL);
+        uint64_t seg0_end = rodata_vaddr + (uint64_t)prog->rodata_len;
+        data_vaddr   = hef_elf64_align_up(seg0_end, HEF_ELF_PAGE_SIZE);
+    }
 
     /* Apply all fixups */
     for (size_t i = 0; i < em.fix_count; ++i) {
@@ -800,6 +974,25 @@ hef_status_t hef_backend_emit_x86_64(const hef_hla_prog_t *prog,
             case X64_FIX_DATA64:
                 x_patch_u64(&em, fx->patch_off, data_vaddr);
                 break;
+            case X64_FIX_RIP_RODATA: {
+                uint64_t next_rva = (uint64_t)HEF_PE64_TEXT_RVA + (uint64_t)(fx->patch_off + 4U);
+                int32_t  rel      = (int32_t)((int64_t)rodata_vaddr - (int64_t)next_rva);
+                x_patch_u32(&em, fx->patch_off, (uint32_t)rel);
+                break;
+            }
+            case X64_FIX_RIP_DATA: {
+                uint64_t next_rva = (uint64_t)HEF_PE64_TEXT_RVA + (uint64_t)(fx->patch_off + 4U);
+                int32_t  rel      = (int32_t)((int64_t)data_vaddr - (int64_t)next_rva);
+                x_patch_u32(&em, fx->patch_off, (uint32_t)rel);
+                break;
+            }
+            case X64_FIX_RIP_IAT: {
+                uint64_t next_rva = (uint64_t)HEF_PE64_TEXT_RVA + (uint64_t)(fx->patch_off + 4U);
+                uint64_t iat_rva  = pe_rdata_rva + (uint64_t)fx->target * 8ULL;
+                int32_t  rel      = (int32_t)((int64_t)iat_rva - (int64_t)next_rva);
+                x_patch_u32(&em, fx->patch_off, (uint32_t)rel);
+                break;
+            }
         }
     }
 
@@ -808,13 +1001,21 @@ hef_status_t hef_backend_emit_x86_64(const hef_hla_prog_t *prog,
     free(func_offs);
     free(em.fixups);
 
-    uint8_t *elf = NULL;
-    size_t   elf_len = 0U;
-    hef_status_t st = hef_elf64_emit(HEF_ISA_X86_64,
-                                     em.buf, em.len,
-                                     prog->rodata, prog->rodata_len,
-                                     entry_off, data_vaddr, HEF_SCRATCH_MEM_BYTES,
-                                     &elf, &elf_len, err);
+    uint8_t *bin = NULL;
+    size_t   bin_len = 0U;
+    hef_status_t st;
+    if (exe_format == HEF_EXE_PE64) {
+        st = hef_pe64_emit(em.buf, em.len,
+                           prog->rodata, prog->rodata_len,
+                           entry_off, (uint32_t)HEF_SCRATCH_MEM_BYTES,
+                           &bin, &bin_len, err);
+    } else {
+        st = hef_elf64_emit(HEF_ISA_X86_64,
+                            em.buf, em.len,
+                            prog->rodata, prog->rodata_len,
+                            entry_off, data_vaddr, HEF_SCRATCH_MEM_BYTES,
+                            &bin, &bin_len, err);
+    }
     uint32_t code_bytes = (uint32_t)em.len;
     free(em.buf);
     if (st != HEF_OK) {
@@ -822,14 +1023,23 @@ hef_status_t hef_backend_emit_x86_64(const hef_hla_prog_t *prog,
     }
 
     out->isa              = HEF_ISA_X86_64;
+    out->exe_format       = exe_format;
     out->profile          = profile;
     out->hw_features      = (profile == HEF_PROFILE_SIMD) ? HEF_HW_FEAT_SSE2 : 0ULL;
-    out->elf_bytes        = elf;
-    out->elf_len          = elf_len;
+    out->elf_bytes        = bin;
+    out->elf_len          = bin_len;
     out->code_bytes       = code_bytes;
     out->rodata_bytes     = prog->rodata_len;
     out->translated_insts = translated;
     out->codegen_ns       = fci_now_ns() - t0;
-    fci_blake3_hash(elf, elf_len, &out->elf_blake3);
+    fci_blake3_hash(bin, bin_len, &out->elf_blake3);
     return HEF_OK;
+}
+
+hef_status_t hef_backend_emit_x86_64(const hef_hla_prog_t *prog,
+                                     const hef_fpm_t *fpm,
+                                     hef_opt_profile_t profile,
+                                     hef_native_artifact_t *out,
+                                     hef_err_t *err) {
+    return hef_backend_emit_x86_64_ex(prog, fpm, profile, HEF_EXE_ELF64, out, err);
 }

@@ -32,7 +32,11 @@ typedef enum {
     TOK_KW_IF,
     TOK_KW_ELSE,
     TOK_KW_WHILE,
+    TOK_KW_DO,
     TOK_KW_FOR,
+    TOK_KW_SWITCH,
+    TOK_KW_CASE,
+    TOK_KW_DEFAULT,
     TOK_KW_BREAK,
     TOK_KW_CONTINUE,
     TOK_KW_RETURN,
@@ -114,6 +118,7 @@ typedef struct {
     uint32_t break_count;
     uint32_t cont_pcs[64];
     uint32_t cont_count;
+    bool     is_switch;
 } hef_loop_ctx_t;
 
 typedef struct {
@@ -363,7 +368,11 @@ static hef_tok_t hef_cc_lex_raw(hef_cc_t *cc) {
         else if (strcmp(t.text, "if") == 0)       t.kind = TOK_KW_IF;
         else if (strcmp(t.text, "else") == 0)     t.kind = TOK_KW_ELSE;
         else if (strcmp(t.text, "while") == 0)    t.kind = TOK_KW_WHILE;
+        else if (strcmp(t.text, "do") == 0)       t.kind = TOK_KW_DO;
         else if (strcmp(t.text, "for") == 0)      t.kind = TOK_KW_FOR;
+        else if (strcmp(t.text, "switch") == 0)   t.kind = TOK_KW_SWITCH;
+        else if (strcmp(t.text, "case") == 0)     t.kind = TOK_KW_CASE;
+        else if (strcmp(t.text, "default") == 0)  t.kind = TOK_KW_DEFAULT;
         else if (strcmp(t.text, "break") == 0)    t.kind = TOK_KW_BREAK;
         else if (strcmp(t.text, "continue") == 0) t.kind = TOK_KW_CONTINUE;
         else if (strcmp(t.text, "return") == 0)   t.kind = TOK_KW_RETURN;
@@ -818,6 +827,50 @@ static bool hef_cc_emit_builtin_call(hef_cc_t *cc, const char *name, bool *handl
         if (!hef_cc_parse_n_args(cc, 0)) return false;
         hef_cc_emit_hostcall(cc, HEF_SDK_UI_CLOSE);
         (void)hef_cc_emit(cc, HLA_OP_MOVI, 0U, 0U, 0U, 0U, 0);
+        return false;
+    }
+
+    /* SDK ABI v1.2: Wall time, Embedded Resources, Sandboxed KV, Signature Info */
+    if (strcmp(name, "hef_time_ms") == 0) {
+        *handled = true;
+        if (!hef_cc_parse_n_args(cc, 0)) return false;
+        hef_cc_emit_hostcall(cc, HEF_SDK_TIME_MS);
+        return false;
+    }
+    if (strcmp(name, "hef_res_count") == 0) {
+        *handled = true;
+        if (!hef_cc_parse_n_args(cc, 0)) return false;
+        hef_cc_emit_hostcall(cc, HEF_SDK_RES_COUNT);
+        return false;
+    }
+    if (strcmp(name, "hef_res_size") == 0) {
+        *handled = true;
+        if (!hef_cc_parse_n_args(cc, 1)) return false;
+        hef_cc_emit_hostcall(cc, HEF_SDK_RES_SIZE);
+        return false;
+    }
+    if (strcmp(name, "hef_res_read") == 0) {
+        *handled = true;
+        if (!hef_cc_parse_n_args(cc, 4)) return false;
+        hef_cc_emit_hostcall(cc, HEF_SDK_RES_READ);
+        return false;
+    }
+    if (strcmp(name, "hef_kv_get") == 0) {
+        *handled = true;
+        if (!hef_cc_parse_n_args(cc, 2)) return false;
+        hef_cc_emit_hostcall(cc, HEF_SDK_KV_GET);
+        return false;
+    }
+    if (strcmp(name, "hef_kv_set") == 0) {
+        *handled = true;
+        if (!hef_cc_parse_n_args(cc, 2)) return false;
+        hef_cc_emit_hostcall(cc, HEF_SDK_KV_SET);
+        return false;
+    }
+    if (strcmp(name, "hef_sig_info") == 0) {
+        *handled = true;
+        if (!hef_cc_parse_n_args(cc, 1)) return false;
+        hef_cc_emit_hostcall(cc, HEF_SDK_SIG_INFO);
         return false;
     }
 
@@ -1575,6 +1628,142 @@ static void hef_cc_parse_stmt_body(hef_cc_t *cc) {
         cc->loop_depth--;
         return;
     }
+    if (cc->cur.kind == TOK_KW_DO) {
+        if (cc->loop_depth >= 16U) {
+            hef_cc_fail(cc, HEF_ERR_LIMIT, "loop nesting depth exceeded");
+            return;
+        }
+        hef_cc_advance(cc);
+        hef_loop_ctx_t *lp = &cc->loops[cc->loop_depth++];
+        memset(lp, 0, sizeof(*lp));
+        uint32_t body_pc = hef_cc_emit(cc, HLA_OP_NOP, 0U, 0U, 0U, 0U, 0);
+        hef_cc_parse_stmt(cc);
+        (void)hef_cc_expect(cc, TOK_KW_WHILE, "expected 'while' after do body");
+        (void)hef_cc_expect(cc, TOK_LPAREN, "expected '(' after while");
+        uint32_t cond_pc = hef_cc_emit(cc, HLA_OP_NOP, 0U, 0U, 0U, 0U, 0);
+        (void)hef_cc_parse_expr(cc);
+        (void)hef_cc_expect(cc, TOK_RPAREN, "expected ')' after do-while condition");
+        (void)hef_cc_expect(cc, TOK_SEMI, "expected ';' after do-while");
+        (void)hef_cc_emit(cc, HLA_OP_JNZ, 0U, 0U, 0U, 0U, (int64_t)body_pc);
+        uint32_t end_pc = hef_cc_emit(cc, HLA_OP_NOP, 0U, 0U, 0U, 0U, 0);
+        if (cc->status == HEF_OK) {
+            for (uint32_t i = 0U; i < lp->break_count; ++i) {
+                cc->cur_fn->insts[lp->break_pcs[i]].imm = (int64_t)end_pc;
+            }
+            for (uint32_t i = 0U; i < lp->cont_count; ++i) {
+                cc->cur_fn->insts[lp->cont_pcs[i]].imm = (int64_t)cond_pc;
+            }
+        }
+        cc->loop_depth--;
+        return;
+    }
+    if (cc->cur.kind == TOK_KW_SWITCH) {
+        if (cc->loop_depth >= 16U) {
+            hef_cc_fail(cc, HEF_ERR_LIMIT, "switch/loop nesting depth exceeded");
+            return;
+        }
+        hef_cc_advance(cc);
+        (void)hef_cc_expect(cc, TOK_LPAREN, "expected '(' after switch");
+        (void)hef_cc_parse_expr(cc);
+        (void)hef_cc_expect(cc, TOK_RPAREN, "expected ')' after switch expression");
+        uint32_t sw_slot = hef_cc_alloc_slot(cc);
+        (void)hef_cc_emit(cc, HLA_OP_STORE64, 0U, 0U, 0U, 0U, (int64_t)sw_slot);
+        (void)hef_cc_expect(cc, TOK_LBRACE, "expected '{' after switch(...)");
+
+        uint32_t jmp_disp_pc = hef_cc_emit(cc, HLA_OP_JMP, 0U, 0U, 0U, 0U, 0);
+
+        hef_loop_ctx_t *lp = &cc->loops[cc->loop_depth++];
+        memset(lp, 0, sizeof(*lp));
+        lp->is_switch = true;
+
+        int64_t  case_vals[128];
+        uint32_t case_pcs[128];
+        uint32_t case_count  = 0U;
+        bool     has_default = false;
+        uint32_t default_pc  = 0U;
+
+        uint32_t saved_locals = cc->local_count;
+        uint32_t saved_slot   = cc->next_slot;
+        cc->scope_depth++;
+
+        while (cc->cur.kind != TOK_RBRACE && cc->cur.kind != TOK_EOF && cc->status == HEF_OK) {
+            if (cc->cur.kind == TOK_KW_CASE) {
+                hef_cc_advance(cc);
+                int64_t sign = 1;
+                bool    bitnot = false;
+                if (cc->cur.kind == TOK_MINUS) {
+                    sign = -1;
+                    hef_cc_advance(cc);
+                } else if (cc->cur.kind == TOK_PLUS) {
+                    hef_cc_advance(cc);
+                } else if (cc->cur.kind == TOK_TILDE) {
+                    bitnot = true;
+                    hef_cc_advance(cc);
+                }
+                if (cc->cur.kind != TOK_NUM) {
+                    hef_cc_fail(cc, HEF_ERR_PARSE, "case label must be an integer constant");
+                    break;
+                }
+                int64_t cval = bitnot ? (int64_t)(~(uint64_t)cc->cur.ival)
+                                      : (sign < 0 ? (int64_t)(0ULL - (uint64_t)cc->cur.ival)
+                                                  : cc->cur.ival);
+                hef_cc_advance(cc);
+                (void)hef_cc_expect(cc, TOK_COLON, "expected ':' after case label");
+                for (uint32_t ci = 0U; ci < case_count; ++ci) {
+                    if (case_vals[ci] == cval) {
+                        hef_cc_fail(cc, HEF_ERR_PARSE, "duplicate case value in switch");
+                        break;
+                    }
+                }
+                if (case_count >= 128U) {
+                    hef_cc_fail(cc, HEF_ERR_LIMIT, "too many case labels in switch");
+                    break;
+                }
+                case_vals[case_count] = cval;
+                case_pcs[case_count]  = hef_cc_emit(cc, HLA_OP_NOP, 0U, 0U, 0U, 0U, 0);
+                case_count++;
+            } else if (cc->cur.kind == TOK_KW_DEFAULT) {
+                hef_cc_advance(cc);
+                (void)hef_cc_expect(cc, TOK_COLON, "expected ':' after default");
+                if (has_default) {
+                    hef_cc_fail(cc, HEF_ERR_PARSE, "duplicate default label in switch");
+                    break;
+                }
+                has_default = true;
+                default_pc  = hef_cc_emit(cc, HLA_OP_NOP, 0U, 0U, 0U, 0U, 0);
+            } else {
+                hef_cc_parse_stmt(cc);
+            }
+        }
+        (void)hef_cc_expect(cc, TOK_RBRACE, "expected '}' closing switch");
+
+        uint32_t falloff_pc = hef_cc_emit(cc, HLA_OP_JMP, 0U, 0U, 0U, 0U, 0);
+        uint32_t disp_pc    = hef_cc_emit(cc, HLA_OP_LOAD64, 1U, 0U, 0U, 0U, (int64_t)sw_slot);
+        for (uint32_t ci = 0U; ci < case_count; ++ci) {
+            (void)hef_cc_emit(cc, HLA_OP_MOVI, 2U, 0U, 0U, 0U, case_vals[ci]);
+            (void)hef_cc_emit(cc, HLA_OP_CMP_EQ, 0U, 1U, 2U, 0U, 0);
+            (void)hef_cc_emit(cc, HLA_OP_JNZ, 0U, 0U, 0U, 0U, (int64_t)case_pcs[ci]);
+        }
+        if (has_default) {
+            (void)hef_cc_emit(cc, HLA_OP_JMP, 0U, 0U, 0U, 0U, (int64_t)default_pc);
+        }
+        uint32_t end_pc = hef_cc_emit(cc, HLA_OP_NOP, 0U, 0U, 0U, 0U, 0);
+
+        if (cc->status == HEF_OK) {
+            cc->cur_fn->insts[jmp_disp_pc].imm = (int64_t)disp_pc;
+            cc->cur_fn->insts[falloff_pc].imm  = (int64_t)end_pc;
+            for (uint32_t i = 0U; i < lp->break_count; ++i) {
+                cc->cur_fn->insts[lp->break_pcs[i]].imm = (int64_t)end_pc;
+            }
+        }
+
+        cc->scope_depth--;
+        cc->local_count = saved_locals;
+        cc->next_slot   = saved_slot;
+        cc->loop_depth--;
+        hef_cc_free_temp(cc);
+        return;
+    }
     if (cc->cur.kind == TOK_KW_FOR) {
         if (cc->loop_depth >= 16U) {
             hef_cc_fail(cc, HEF_ERR_LIMIT, "loop nesting depth exceeded");
@@ -1658,11 +1847,17 @@ static void hef_cc_parse_stmt_body(hef_cc_t *cc) {
     if (cc->cur.kind == TOK_KW_CONTINUE) {
         hef_cc_advance(cc);
         (void)hef_cc_expect(cc, TOK_SEMI, "expected ';' after continue");
-        if (cc->loop_depth == 0U) {
+        hef_loop_ctx_t *lp = NULL;
+        for (uint32_t d = cc->loop_depth; d > 0U; --d) {
+            if (!cc->loops[d - 1U].is_switch) {
+                lp = &cc->loops[d - 1U];
+                break;
+            }
+        }
+        if (lp == NULL) {
             hef_cc_fail(cc, HEF_ERR_PARSE, "continue outside loop");
             return;
         }
-        hef_loop_ctx_t *lp = &cc->loops[cc->loop_depth - 1U];
         if (lp->cont_count >= 64U) {
             hef_cc_fail(cc, HEF_ERR_LIMIT, "too many continues in loop");
             return;

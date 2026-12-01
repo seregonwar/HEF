@@ -250,18 +250,44 @@ static void a_emit_add_sp(a64_emit_t *e, uint32_t bytes) {
     }
 }
 
-/* Linux AArch64 syscall runtime stubs (write=64, exit_group=94, clock_gettime=113) */
-static void a_emit_runtime_stubs(a64_emit_t *e, size_t stub_words[A64_STUB_COUNT]) {
-    /* STUB_TRAP_DIV0: exit_group(136) */
+/* Emit OS-specific syscall: Linux (x8=nr, svc #0) or Darwin ARM64 (x16=nr, svc #0x80) */
+static void a_emit_sys_exit(a64_emit_t *e, bool is_darwin) {
+    if (is_darwin) {
+        a_emit(e, enc_movz(16U, 1U, 0U)); /* Darwin BSD SYS_exit = 1 */
+        a_emit(e, 0xD4001001U);           /* svc #0x80 */
+    } else {
+        a_emit(e, enc_movz(8U, 94U, 0U)); /* Linux SYS_exit_group = 94 */
+        a_emit(e, 0xD4000001U);           /* svc #0 */
+    }
+}
+
+static void a_emit_sys_write(a64_emit_t *e, bool is_darwin) {
+    if (is_darwin) {
+        a_emit(e, enc_movz(16U, 4U, 0U)); /* Darwin BSD SYS_write = 4 */
+        a_emit(e, 0xD4001001U);           /* svc #0x80 */
+    } else {
+        a_emit(e, enc_movz(8U, 64U, 0U)); /* Linux SYS_write = 64 */
+        a_emit(e, 0xD4000001U);           /* svc #0 */
+    }
+}
+
+static uint32_t enc_adrp(uint32_t rd, int64_t page_delta) {
+    uint32_t immlo = (uint32_t)(page_delta & 3LL);
+    uint32_t immhi = (uint32_t)((page_delta >> 2) & 0x7FFFFLL);
+    return 0x90000000U | (immlo << 29U) | (immhi << 5U) | (rd & 31U);
+}
+
+/* AArch64 OS runtime stubs (Linux ELF64 & macOS Apple Silicon Mach-O 64-bit) */
+static void a_emit_runtime_stubs(a64_emit_t *e, bool is_darwin,
+                                 size_t stub_words[A64_STUB_COUNT]) {
+    /* STUB_TRAP_DIV0: exit(136) */
     stub_words[A64_STUB_TRAP_DIV0] = e->count;
     a_emit(e, enc_movz(0U, (uint16_t)HEF_TRAP_DIV_ZERO, 0U));
-    a_emit(e, enc_movz(8U, 94U, 0U));
-    a_emit(e, 0xD4000001U); /* svc #0 */
+    a_emit_sys_exit(e, is_darwin);
 
-    /* STUB_EXIT(x0=code): exit_group(x0) */
+    /* STUB_EXIT(x0=code): exit(x0) */
     stub_words[A64_STUB_EXIT] = e->count;
-    a_emit(e, enc_movz(8U, 94U, 0U));
-    a_emit(e, 0xD4000001U);
+    a_emit_sys_exit(e, is_darwin);
 
     /* STUB_MEM_SIZE(): return HEF_SCRATCH_MEM_BYTES */
     stub_words[A64_STUB_MEM_SIZE] = e->count;
@@ -273,33 +299,55 @@ static void a_emit_runtime_stubs(a64_emit_t *e, size_t stub_words[A64_STUB_COUNT
     a_emit(e, enc_mov_reg(2U, 1U));   /* x2 = len */
     a_emit(e, enc_mov_reg(1U, 0U));   /* x1 = buf */
     a_emit(e, enc_movz(0U, 1U, 0U));  /* x0 = 1 (stdout) */
-    a_emit(e, enc_movz(8U, 64U, 0U)); /* x8 = SYS_write */
-    a_emit(e, 0xD4000001U);
+    a_emit_sys_write(e, is_darwin);
     a_emit(e, 0xD65F03C0U);
 
     /* STUB_PRINT_STR(x0=ro_off, x1=len): write(1, x28 + x0, x1) */
     stub_words[A64_STUB_PRINT_STR] = e->count;
-    a_emit(e, enc_mov_reg(2U, 1U));     /* x2 = len */
-    a_emit(e, enc_add_reg(1U, 28U, 0U));/* x1 = x28 + ro_off */
-    a_emit(e, enc_movz(0U, 1U, 0U));    /* x0 = 1 */
-    a_emit(e, enc_movz(8U, 64U, 0U));   /* x8 = SYS_write */
-    a_emit(e, 0xD4000001U);
+    a_emit(e, enc_mov_reg(2U, 1U));      /* x2 = len */
+    a_emit(e, enc_add_reg(1U, 28U, 0U)); /* x1 = x28 + ro_off */
+    a_emit(e, enc_movz(0U, 1U, 0U));     /* x0 = 1 */
+    a_emit_sys_write(e, is_darwin);
     a_emit(e, 0xD65F03C0U);
 
-    /* STUB_CLOCK_NS(): clock_gettime(CLOCK_MONOTONIC=1, sp) -> sec*1e9 + nsec */
+    /* STUB_CLOCK_NS(): monotonic nanoseconds */
     stub_words[A64_STUB_CLOCK_NS] = e->count;
-    a_emit(e, enc_sub_imm(31U, 31U, 32U));
-    a_emit(e, enc_movz(0U, 1U, 0U));
-    a_emit(e, enc_add_imm(1U, 31U, 0U)); /* mov x1, sp */
-    a_emit(e, enc_movz(8U, 113U, 0U));   /* SYS_clock_gettime */
-    a_emit(e, 0xD4000001U);
-    a_emit(e, enc_ldr64_u(9U, 31U, 0U));  /* sec */
-    a_emit(e, enc_ldr64_u(10U, 31U, 8U)); /* nsec */
-    a_mov_imm64(e, 11U, 1000000000ULL);
-    a_emit(e, 0x9B007C00U | (11U << 16U) | (9U << 5U) | 9U); /* mul x9, x9, x11 */
-    a_emit(e, enc_add_reg(0U, 9U, 10U));
-    a_emit(e, enc_add_imm(31U, 31U, 32U));
-    a_emit(e, 0xD65F03C0U);
+    if (is_darwin) {
+        /* Apple Silicon user-space architectural timer: zero syscalls, overflow-free */
+        a_emit(e, 0xD53BE049U); /* mrs x9, cntvct_el0 */
+        a_emit(e, 0xD53BE00AU); /* mrs x10, cntfrq_el0 */
+        a_emit(e, enc_mov_reg(0U, 9U));
+        /* cbz x10, +8 -> fallback raw ticks if freq == 0 */
+        size_t cbz_idx = e->count;
+        a_emit(e, 0xB4000000U | 10U);
+        a_emit(e, 0x9AC00800U | (10U << 16U) | (9U << 5U) | 11U);              /* udiv x11, x9, x10 (sec) */
+        a_emit(e, 0x9B008000U | (10U << 16U) | (9U << 10U) | (11U << 5U) | 12U); /* msub x12, x11, x10, x9 (rem) */
+        a_mov_imm64(e, 13U, 1000000000ULL);
+        a_emit(e, 0x9B007C00U | (13U << 16U) | (11U << 5U) | 11U);             /* mul x11, x11, 1e9 */
+        a_emit(e, 0x9B007C00U | (13U << 16U) | (12U << 5U) | 12U);             /* mul x12, x12, 1e9 */
+        a_emit(e, 0x9AC00800U | (10U << 16U) | (12U << 5U) | 12U);             /* udiv x12, x12, x10 */
+        a_emit(e, enc_add_reg(0U, 11U, 12U));
+        size_t done_idx = e->count;
+        if (!e->oom) {
+            int32_t d = (int32_t)done_idx - (int32_t)cbz_idx;
+            e->words[cbz_idx] = 0xB4000000U | (((uint32_t)d & 0x7FFFFU) << 5U) | 10U;
+        }
+        a_emit(e, 0xD65F03C0U);
+    } else {
+        /* Linux clock_gettime(CLOCK_MONOTONIC=1, sp) -> sec*1e9 + nsec */
+        a_emit(e, enc_sub_imm(31U, 31U, 32U));
+        a_emit(e, enc_movz(0U, 1U, 0U));
+        a_emit(e, enc_add_imm(1U, 31U, 0U)); /* mov x1, sp */
+        a_emit(e, enc_movz(8U, 113U, 0U));   /* SYS_clock_gettime */
+        a_emit(e, 0xD4000001U);
+        a_emit(e, enc_ldr64_u(9U, 31U, 0U));  /* sec */
+        a_emit(e, enc_ldr64_u(10U, 31U, 8U)); /* nsec */
+        a_mov_imm64(e, 11U, 1000000000ULL);
+        a_emit(e, 0x9B007C00U | (11U << 16U) | (9U << 5U) | 9U); /* mul x9, x9, x11 */
+        a_emit(e, enc_add_reg(0U, 9U, 10U));
+        a_emit(e, enc_add_imm(31U, 31U, 32U));
+        a_emit(e, 0xD65F03C0U);
+    }
 
     /* STUB_PRINT_U64(x0=val): format unsigned decimal + '\n' and write(1, ptr, len) */
     stub_words[A64_STUB_PRINT_U64] = e->count;
@@ -323,8 +371,7 @@ static void a_emit_runtime_stubs(a64_emit_t *e, size_t stub_words[A64_STUB_COUNT
     a_emit(e, enc_sub_reg(2U, 12U, 10U));  /* x2 = end - cur */
     a_emit(e, enc_mov_reg(1U, 10U));       /* x1 = cur */
     a_emit(e, enc_movz(0U, 1U, 0U));       /* x0 = 1 */
-    a_emit(e, enc_movz(8U, 64U, 0U));      /* SYS_write */
-    a_emit(e, 0xD4000001U);
+    a_emit_sys_write(e, is_darwin);
     a_emit(e, enc_add_imm(31U, 31U, 48U));
     a_emit(e, 0xD65F03C0U);
 
@@ -361,21 +408,22 @@ static void a_emit_runtime_stubs(a64_emit_t *e, size_t stub_words[A64_STUB_COUNT
     a_emit(e, enc_sub_reg(2U, 12U, 10U));
     a_emit(e, enc_mov_reg(1U, 10U));
     a_emit(e, enc_movz(0U, 1U, 0U));
-    a_emit(e, enc_movz(8U, 64U, 0U));
-    a_emit(e, 0xD4000001U);
+    a_emit_sys_write(e, is_darwin);
     a_emit(e, enc_add_imm(31U, 31U, 48U));
     a_emit(e, 0xD65F03C0U);
 }
 
-hef_status_t hef_backend_emit_aarch64(const hef_hla_prog_t *prog,
-                                      const hef_fpm_t *fpm,
-                                      hef_opt_profile_t profile,
-                                      hef_native_artifact_t *out,
-                                      hef_err_t *err) {
+hef_status_t hef_backend_emit_aarch64_ex(const hef_hla_prog_t *prog,
+                                         const hef_fpm_t *fpm,
+                                         hef_opt_profile_t profile,
+                                         hef_exe_format_t exe_format,
+                                         hef_native_artifact_t *out,
+                                         hef_err_t *err) {
     (void)fpm;
     if (prog == NULL || out == NULL) {
-        return hef_err_set(err, HEF_ERR_INVAL, "NULL argument to hef_backend_emit_aarch64");
+        return hef_err_set(err, HEF_ERR_INVAL, "NULL argument to hef_backend_emit_aarch64_ex");
     }
+    bool is_darwin = (exe_format == HEF_EXE_MACHO64);
     memset(out, 0, sizeof(*out));
     uint64_t t0 = fci_now_ns();
 
@@ -416,7 +464,7 @@ hef_status_t hef_backend_emit_aarch64(const hef_hla_prog_t *prog,
     a_add_fix(&em, A64_FIX_B_STUB, em.count, 0U, A64_STUB_EXIT);
     a_emit(&em, 0x14000000U); /* b STUB_EXIT */
 
-    a_emit_runtime_stubs(&em, stub_words);
+    a_emit_runtime_stubs(&em, is_darwin, stub_words);
 
     uint32_t translated = 0U;
 
@@ -748,10 +796,11 @@ hef_status_t hef_backend_emit_aarch64(const hef_hla_prog_t *prog,
     }
 
     size_t   code_len     = em.count * 4U;
-    uint64_t code_vaddr   = hef_elf64_code_vaddr();
+    uint64_t code_vaddr   = is_darwin ? hef_macho64_code_vaddr() : hef_elf64_code_vaddr();
     uint64_t rodata_vaddr = hef_elf64_align_up(code_vaddr + (uint64_t)code_len, 16ULL);
     uint64_t seg0_end     = rodata_vaddr + (uint64_t)prog->rodata_len;
-    uint64_t data_vaddr   = hef_elf64_align_up(seg0_end, HEF_ELF_PAGE_SIZE);
+    uint64_t data_vaddr   = hef_elf64_align_up(seg0_end,
+                                               is_darwin ? HEF_MACHO_PAGE_SIZE : HEF_ELF_PAGE_SIZE);
 
     /* Apply all fixups */
     for (size_t i = 0; i < em.fix_count; ++i) {
@@ -791,10 +840,22 @@ hef_status_t hef_backend_emit_aarch64(const hef_hla_prog_t *prog,
             case A64_FIX_DATA64: {
                 uint64_t val = (fx->kind == A64_FIX_RODATA64) ? rodata_vaddr : data_vaddr;
                 uint32_t rd  = fx->target;
-                em.words[fx->word_idx + 0U] = enc_movz(rd, (uint16_t)(val & 0xFFFFU), 0U);
-                em.words[fx->word_idx + 1U] = enc_movk(rd, (uint16_t)((val >> 16U) & 0xFFFFU), 1U);
-                em.words[fx->word_idx + 2U] = enc_movk(rd, (uint16_t)((val >> 32U) & 0xFFFFU), 2U);
-                em.words[fx->word_idx + 3U] = enc_movk(rd, (uint16_t)((val >> 48U) & 0xFFFFU), 3U);
+                if (is_darwin) {
+                    /* Position-independent PC-relative ADRP + ADD (required for MH_PIE / ASLR) */
+                    uint64_t pc_va      = code_vaddr + (uint64_t)fx->word_idx * 4ULL;
+                    uint64_t pc_page    = pc_va & ~0xFFFULL;
+                    uint64_t tgt_page   = val & ~0xFFFULL;
+                    int64_t  page_delta = ((int64_t)(tgt_page - pc_page)) / 4096LL;
+                    em.words[fx->word_idx + 0U] = enc_adrp(rd, page_delta);
+                    em.words[fx->word_idx + 1U] = enc_add_imm(rd, rd, (uint32_t)(val & 0xFFFU));
+                    em.words[fx->word_idx + 2U] = 0xD503201FU; /* nop */
+                    em.words[fx->word_idx + 3U] = 0xD503201FU; /* nop */
+                } else {
+                    em.words[fx->word_idx + 0U] = enc_movz(rd, (uint16_t)(val & 0xFFFFU), 0U);
+                    em.words[fx->word_idx + 1U] = enc_movk(rd, (uint16_t)((val >> 16U) & 0xFFFFU), 1U);
+                    em.words[fx->word_idx + 2U] = enc_movk(rd, (uint16_t)((val >> 32U) & 0xFFFFU), 2U);
+                    em.words[fx->word_idx + 3U] = enc_movk(rd, (uint16_t)((val >> 48U) & 0xFFFFU), 3U);
+                }
                 break;
             }
         }
@@ -820,27 +881,41 @@ hef_status_t hef_backend_emit_aarch64(const hef_hla_prog_t *prog,
     }
     free(em.words);
 
-    uint8_t *elf = NULL;
-    size_t   elf_len = 0U;
-    hef_status_t st = hef_elf64_emit(HEF_ISA_AARCH64,
-                                     code_bytes_buf, code_len,
-                                     prog->rodata, prog->rodata_len,
-                                     entry_word * 4U, data_vaddr, HEF_SCRATCH_MEM_BYTES,
-                                     &elf, &elf_len, err);
+    uint8_t *bin     = NULL;
+    size_t   bin_len = 0U;
+    hef_status_t st  = is_darwin
+        ? hef_macho64_emit(code_bytes_buf, code_len,
+                           prog->rodata, prog->rodata_len,
+                           entry_word * 4U, data_vaddr, HEF_SCRATCH_MEM_BYTES,
+                           &bin, &bin_len, err)
+        : hef_elf64_emit(HEF_ISA_AARCH64,
+                         code_bytes_buf, code_len,
+                         prog->rodata, prog->rodata_len,
+                         entry_word * 4U, data_vaddr, HEF_SCRATCH_MEM_BYTES,
+                         &bin, &bin_len, err);
     free(code_bytes_buf);
     if (st != HEF_OK) {
         return st;
     }
 
     out->isa              = HEF_ISA_AARCH64;
+    out->exe_format       = exe_format;
     out->profile          = profile;
     out->hw_features      = (profile == HEF_PROFILE_SIMD) ? HEF_HW_FEAT_NEON : 0ULL;
-    out->elf_bytes        = elf;
-    out->elf_len          = elf_len;
+    out->elf_bytes        = bin;
+    out->elf_len          = bin_len;
     out->code_bytes       = (uint32_t)code_len;
     out->rodata_bytes     = prog->rodata_len;
     out->translated_insts = translated;
     out->codegen_ns       = fci_now_ns() - t0;
-    fci_blake3_hash(elf, elf_len, &out->elf_blake3);
+    fci_blake3_hash(bin, bin_len, &out->elf_blake3);
     return HEF_OK;
+}
+
+hef_status_t hef_backend_emit_aarch64(const hef_hla_prog_t *prog,
+                                      const hef_fpm_t *fpm,
+                                      hef_opt_profile_t profile,
+                                      hef_native_artifact_t *out,
+                                      hef_err_t *err) {
+    return hef_backend_emit_aarch64_ex(prog, fpm, profile, HEF_EXE_ELF64, out, err);
 }

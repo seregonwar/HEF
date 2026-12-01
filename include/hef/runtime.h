@@ -34,38 +34,47 @@ typedef struct {
     bool              disable_cache;     /* Force translation without reading/writing cache */
     bool              strict_cache;      /* Fail with HEF_ERR_CACHE_TAMPER instead of healing */
     bool              capture_output;    /* Capture child stdout/stderr in result */
-    bool              force_vm;          /* Force Canonical HLA VM execution even on Linux CLI */
+    bool              force_vm;          /* Force Canonical HLA VM execution even on native hosts */
+    bool              require_sig;       /* Reject unsigned .hef containers (HEF_ERR_SIG) */
+    bool              has_expected_pubkey;
+    uint8_t           expected_pubkey[HEF_ED25519_PUB_BYTES];
     uint32_t          headless_frames;   /* If >0, run GUI via deterministic headless backend */
     hef_ui_backend_t *ui_backend;        /* Optional custom UI backend override */
-    const char       *emit_native_path;  /* Optional: also write materialized ELF64 to path */
+    const char       *emit_native_path;  /* Optional: also write materialized native binary to path */
     uint64_t          timeout_ms;        /* 0 = default 30s (unlimited for interactive UI) */
 } hef_run_opts_t;
 
 typedef struct {
-    bool         cache_hit;
-    bool         cache_healed;
-    bool         used_vm;
-    bool         ui_used;
-    int          exit_code;
-    uint32_t     translated_insts;   /* 0 on warm cache hit! */
-    uint32_t     native_code_bytes;
-    uint32_t     native_elf_bytes;
-    uint64_t     ui_frames_rendered;
-    uint64_t     ui_non_black_pixels;
-    uint64_t     load_verify_ns;
-    uint64_t     cache_lookup_ns;
-    uint64_t     translate_ns;       /* 0 on warm cache hit! */
-    uint64_t     exec_ns;
-    uint64_t     total_ns;
-    hef_isa_t    host_isa;
-    fci_digest_t hef_digest;
-    fci_digest_t cache_key;
-    fci_digest_t native_digest;
-    fci_digest_t ui_frame_digest;
-    char        *stdout_buf;
-    size_t       stdout_len;
-    char        *stderr_buf;
-    size_t       stderr_len;
+    bool             cache_hit;
+    bool             cache_healed;
+    bool             used_vm;
+    bool             ui_used;
+    bool             signed_valid;
+    hef_exe_format_t exe_format;
+    int              exit_code;
+    uint32_t         translated_insts;   /* 0 on warm cache hit! */
+    uint32_t         native_code_bytes;
+    uint32_t         native_elf_bytes;
+    uint32_t         resource_count;
+    uint64_t         ui_frames_rendered;
+    uint64_t         ui_non_black_pixels;
+    uint64_t         load_verify_ns;
+    uint64_t         cache_lookup_ns;
+    uint64_t         translate_ns;       /* 0 on warm cache hit! */
+    uint64_t         exec_ns;
+    uint64_t         total_ns;
+    hef_isa_t        host_isa;
+    fci_digest_t     hef_digest;
+    fci_digest_t     cache_key;
+    fci_digest_t     native_digest;
+    fci_digest_t     ui_frame_digest;
+    char             signer[64];
+    char             sig_fingerprint[17];
+    uint8_t          signer_pubkey[HEF_ED25519_PUB_BYTES];
+    char            *stdout_buf;
+    size_t           stdout_len;
+    char            *stderr_buf;
+    size_t           stderr_len;
 } hef_run_result_t;
 
 void hef_run_result_free(hef_run_result_t *res);

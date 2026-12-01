@@ -3,7 +3,7 @@
 # Copyright (c) 2026 Seregon. SPDX-License-Identifier: GPL-3.0-only
 set -euo pipefail
 
-VERSION="${1:-0.1.0}"
+VERSION="${1:-0.2.0}"
 ARCH="${2:-amd64}"
 BUILD_DIR="${3:-build}"
 SHOWCASE_HEF="${4:-hef-showcase.hef}"

@@ -181,23 +181,31 @@ jobs:
           ./build-filc/hef run artifacts-out/classic_superset.hef --cache-dir "$CACHE_DIR" \
             > artifacts-out/classic_superset.out
 
-          # Portable Desktop GUI Showcase (compiled once on x86_64, run on Linux/macOS/Windows)
+          # Portable Desktop GUI Showcase (compiled once on x86_64 with HRES + Ed25519 signature)
+          ./build-filc/hef keygen -o artifacts-out/ci_release.key --pub artifacts-out/ci_release.pub
           ./build-filc/hef compile examples/hef_showcase.c \
             -o artifacts-out/hef-showcase.hef \
-            --app-id io.seregonwar.hef.showcase
+            --app-id io.seregonwar.hef.showcase \
+            --resource meta=assets/showcase_meta.txt \
+            --sign-key artifacts-out/ci_release.key \
+            --signer "Seregon HEF CI"
           ./build-filc/hef wrap artifacts-out/hef-showcase.hef \
             -o artifacts-out/hef-showcase.self \
             --policy desktop-sandbox
-          ./build-filc/hef verify artifacts-out/hef-showcase.hef
-          ./build-filc/hef verify artifacts-out/hef-showcase.self
+          ./build-filc/hef verify --require-sig --pubkey artifacts-out/ci_release.pub artifacts-out/hef-showcase.hef
+          ./build-filc/hef verify --require-sig --pubkey artifacts-out/ci_release.pub artifacts-out/hef-showcase.self
+          ./build-filc/hef inspect artifacts-out/hef-showcase.hef
           ./build-filc/hef run artifacts-out/hef-showcase.hef \
             --cache-dir "$CACHE_DIR" \
+            --require-sig --pubkey artifacts-out/ci_release.pub \
             --headless-frames 5 \
             --report artifacts-out/showcase_linux.json > artifacts-out/showcase_bench.out
           grep -q "HEF_SHOWCASE_BENCH" artifacts-out/showcase_bench.out
           grep -Eq '"ui_used"[[:space:]]*:[[:space:]]*true' artifacts-out/showcase_linux.json
           grep -Eq '"ui_frames_rendered"[[:space:]]*:[[:space:]]*5' artifacts-out/showcase_linux.json
-          ./build-filc/hef-launcher --headless-frames 3 artifacts-out/hef-showcase.hef
+          grep -Eq '"signed"[[:space:]]*:[[:space:]]*true' artifacts-out/showcase_linux.json
+          grep -Eq '"resource_count"[[:space:]]*:[[:space:]]*1' artifacts-out/showcase_linux.json
+          ./build-filc/hef-launcher --headless-frames 3 --require-sig --pubkey artifacts-out/ci_release.pub artifacts-out/hef-showcase.hef
           ./build-filc/hef-launcher --inspect --headless-frames 3 artifacts-out/hef-showcase.hef
 
           ./build-filc/hef cache stats --cache-dir "$CACHE_DIR"
@@ -215,6 +223,7 @@ jobs:
             artifacts-out/classic_superset.hef
             artifacts-out/hef-showcase.hef
             artifacts-out/hef-showcase.self
+            artifacts-out/ci_release.pub
             artifacts-out/fib_native.out
             artifacts-out/simd_native.out
             artifacts-out/classic_superset.out
@@ -424,15 +433,16 @@ jobs:
 
           # Compile & verify portable GUI showcase + Linux desktop launcher + installers
           ./build-native/hef compile examples/hef_showcase.c -o /tmp/hef-showcase.hef \
-            --app-id io.seregonwar.hef.showcase
+            --app-id io.seregonwar.hef.showcase \
+            --resource meta=assets/showcase_meta.txt
           ./build-native/hef-launcher --headless-frames 3 /tmp/hef-showcase.hef
           ./build-native/hef-launcher --inspect --headless-frames 3 /tmp/hef-showcase.hef
           if [ "${{ matrix.mode }}" = "release" ]; then
             DEB_ARCH="amd64"
             if [ "${{ matrix.arch }}" = "aarch64" ]; then DEB_ARCH="arm64"; fi
-            bash installer/linux/build_linux_installers.sh 0.1.0 "$DEB_ARCH" build-native /tmp/hef-showcase.hef dist-linux
-            dpkg-deb --info "dist-linux/hef-desktop_0.1.0_${DEB_ARCH}.deb"
-            test -x "dist-linux/hef-desktop-0.1.0-linux-${DEB_ARCH}.sh"
+            bash installer/linux/build_linux_installers.sh 0.2.0 "$DEB_ARCH" build-native /tmp/hef-showcase.hef dist-linux
+            dpkg-deb --info "dist-linux/hef-desktop_0.2.0_${DEB_ARCH}.deb"
+            test -x "dist-linux/hef-desktop-0.2.0-linux-${DEB_ARCH}.sh"
           fi
 
       - name: Run Clang libFuzzer smoke suite (3 targets x 3s, FastCi accelerated)
@@ -490,23 +500,50 @@ jobs:
           name: hef-x86_64-portable
           path: x86_64-artifacts
 
-      - name: Execute Linux-compiled hef-showcase.hef on macOS & build .pkg/.dmg installers
+      - name: Execute Linux-compiled .hef natively via Mach-O64 & Showcase on macOS + build .pkg/.dmg
         run: |
           set -euo pipefail
-          ./build-macos/hef verify x86_64-artifacts/hef-showcase.hef
+          MAC_CACHE="$PWD/mac-cache"
+
+          # Prove Linux-x86_64-compiled .hef binaries execute NATIVELY as W^X Mach-O64 on Apple Silicon!
+          ./build-macos/hef run x86_64-artifacts/fib_checksum.hef --cache-dir "$MAC_CACHE" \
+            --report fib_mac_cold.json > fib_mac_cold.out
+          ./build-macos/hef run x86_64-artifacts/fib_checksum.hef --cache-dir "$MAC_CACHE" \
+            --report fib_mac_warm.json > fib_mac_warm.out
+          ./build-macos/hef run x86_64-artifacts/simd_dot.hef --profile simd --cache-dir "$MAC_CACHE" \
+            > simd_mac_neon.out
+          ./build-macos/hef run x86_64-artifacts/simd_dot.hef --profile scalar --cache-dir "$MAC_CACHE" \
+            > simd_mac_scalar.out
+          ./build-macos/hef run x86_64-artifacts/classic_superset.hef --cache-dir "$MAC_CACHE" \
+            > classic_mac.out
+
+          diff -u x86_64-artifacts/fib_native.out fib_mac_cold.out
+          diff -u x86_64-artifacts/fib_native.out fib_mac_warm.out
+          diff -u x86_64-artifacts/simd_native.out simd_mac_neon.out
+          diff -u x86_64-artifacts/simd_native.out simd_mac_scalar.out
+          diff -u x86_64-artifacts/classic_superset.out classic_mac.out
+          grep -Eq '"execution_mode"[[:space:]]*:[[:space:]]*"native-macho64"' fib_mac_cold.json
+          grep -Eq '"execution_mode"[[:space:]]*:[[:space:]]*"native-macho64"' fib_mac_warm.json
+          grep -Eq '"cache_hit"[[:space:]]*:[[:space:]]*true' fib_mac_warm.json
+          grep -Eq '"translated_insts"[[:space:]]*:[[:space:]]*0' fib_mac_warm.json
+
+          # Verify Ed25519 signature + HRES + headless GUI showcase on macOS
+          ./build-macos/hef verify --require-sig --pubkey x86_64-artifacts/ci_release.pub x86_64-artifacts/hef-showcase.hef
           ./build-macos/hef run x86_64-artifacts/hef-showcase.hef \
+            --require-sig --pubkey x86_64-artifacts/ci_release.pub \
             --headless-frames 5 \
             --report showcase_macos.json > showcase_macos.out
           diff -u x86_64-artifacts/showcase_bench.out showcase_macos.out
           grep -Eq '"ui_used"[[:space:]]*:[[:space:]]*true' showcase_macos.json
           grep -Eq '"ui_frames_rendered"[[:space:]]*:[[:space:]]*5' showcase_macos.json
+          grep -Eq '"signed"[[:space:]]*:[[:space:]]*true' showcase_macos.json
 
-          ./build-macos/hef-launcher --headless-frames 3 x86_64-artifacts/hef-showcase.hef
+          ./build-macos/hef-launcher --headless-frames 3 --require-sig --pubkey x86_64-artifacts/ci_release.pub x86_64-artifacts/hef-showcase.hef
           ./build-macos/hef-launcher --inspect --headless-frames 3 x86_64-artifacts/hef-showcase.hef
 
-          bash installer/macos/build_macos_installer.sh 0.1.0 arm64 build-macos x86_64-artifacts/hef-showcase.hef dist-macos
-          test -s dist-macos/HEF-Desktop-0.1.0-macos-arm64.pkg
-          test -s dist-macos/HEF-Desktop-0.1.0-macos-arm64.dmg
+          bash installer/macos/build_macos_installer.sh 0.2.0 arm64 build-macos x86_64-artifacts/hef-showcase.hef dist-macos
+          test -s dist-macos/HEF-Desktop-0.2.0-macos-arm64.pkg
+          test -s dist-macos/HEF-Desktop-0.2.0-macos-arm64.dmg
 
   desktop-windows:
     name: Desktop Windows x64 (MSVC + Win32 + NSIS + Cross-OS Showcase)
@@ -550,29 +587,62 @@ jobs:
           name: hef-x86_64-portable
           path: x86_64-artifacts
 
-      - name: Execute Linux-compiled hef-showcase.hef on Windows & build NSIS setup.exe
+      - name: Execute Linux-compiled .hef natively via PE32+ & Showcase on Windows + build NSIS setup.exe
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          .\build-win\Release\hef.exe verify x86_64-artifacts\hef-showcase.hef
+          $winCache = Join-Path $PWD "win-cache"
+
+          # Prove Linux-x86_64-compiled .hef binaries execute NATIVELY as W^X PE32+ .exe on Windows x64!
+          .\build-win\Release\hef.exe run x86_64-artifacts\fib_checksum.hef --cache-dir $winCache --report fib_win_cold.json | Out-File -Encoding ascii fib_win_cold.out
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          .\build-win\Release\hef.exe run x86_64-artifacts\fib_checksum.hef --cache-dir $winCache --report fib_win_warm.json | Out-File -Encoding ascii fib_win_warm.out
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          .\build-win\Release\hef.exe run x86_64-artifacts\simd_dot.hef --profile simd --cache-dir $winCache | Out-File -Encoding ascii simd_win_sse2.out
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          .\build-win\Release\hef.exe run x86_64-artifacts\simd_dot.hef --profile scalar --cache-dir $winCache | Out-File -Encoding ascii simd_win_scalar.out
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          .\build-win\Release\hef.exe run x86_64-artifacts\classic_superset.hef --cache-dir $winCache | Out-File -Encoding ascii classic_win.out
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-          .\build-win\Release\hef.exe run x86_64-artifacts\hef-showcase.hef --headless-frames 5 --report showcase_win.json | Out-File -Encoding ascii showcase_win.out
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          function Assert-SameOutput($refPath, $gotPath, $label) {
+            $a = (Get-Content -Raw $refPath).Replace("`r`n", "`n").Trim()
+            $b = (Get-Content -Raw $gotPath).Replace("`r`n", "`n").Trim()
+            if ($a -ne $b) {
+              Write-Error "Cross-OS PE32+ mismatch ($label)!`nLinux:`n$a`nWindows:`n$b"
+              exit 1
+            }
+          }
+          Assert-SameOutput x86_64-artifacts\fib_native.out fib_win_cold.out "fib cold"
+          Assert-SameOutput x86_64-artifacts\fib_native.out fib_win_warm.out "fib warm"
+          Assert-SameOutput x86_64-artifacts\simd_native.out simd_win_sse2.out "simd sse2"
+          Assert-SameOutput x86_64-artifacts\simd_native.out simd_win_scalar.out "simd scalar"
+          Assert-SameOutput x86_64-artifacts\classic_superset.out classic_win.out "classic_superset"
 
-          $refTxt = (Get-Content -Raw x86_64-artifacts\showcase_bench.out).Replace("`r`n", "`n").Trim()
-          $winTxt = (Get-Content -Raw showcase_win.out).Replace("`r`n", "`n").Trim()
-          if ($refTxt -ne $winTxt) {
-            Write-Error "Cross-OS showcase benchmark mismatch!`nLinux:`n$refTxt`nWindows:`n$winTxt"
+          $coldRep = Get-Content -Raw fib_win_cold.json
+          $warmRep = Get-Content -Raw fib_win_warm.json
+          if ($coldRep -notmatch '"execution_mode"\s*:\s*"native-pe64"' -or
+              $warmRep -notmatch '"execution_mode"\s*:\s*"native-pe64"' -or
+              $warmRep -notmatch '"cache_hit"\s*:\s*true' -or
+              $warmRep -notmatch '"translated_insts"\s*:\s*0') {
+            Write-Error "Unexpected Windows PE32+ telemetry:`nCold: $coldRep`nWarm: $warmRep"
             exit 1
           }
+
+          .\build-win\Release\hef.exe verify --require-sig --pubkey x86_64-artifacts\ci_release.pub x86_64-artifacts\hef-showcase.hef
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          .\build-win\Release\hef.exe run x86_64-artifacts\hef-showcase.hef --require-sig --pubkey x86_64-artifacts\ci_release.pub --headless-frames 5 --report showcase_win.json | Out-File -Encoding ascii showcase_win.out
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          Assert-SameOutput x86_64-artifacts\showcase_bench.out showcase_win.out "showcase"
           $rep = Get-Content -Raw showcase_win.json
-          if ($rep -notmatch '"ui_used"\s*:\s*true' -or $rep -notmatch '"ui_frames_rendered"\s*:\s*5') {
+          if ($rep -notmatch '"ui_used"\s*:\s*true' -or $rep -notmatch '"ui_frames_rendered"\s*:\s*5' -or $rep -notmatch '"signed"\s*:\s*true') {
             Write-Error "Unexpected showcase_win.json: $rep"
             exit 1
           }
 
-          $p1 = Start-Process -FilePath ".\build-win\Release\hef-launcher.exe" -ArgumentList @("--headless-frames", "3", "x86_64-artifacts\hef-showcase.hef") -Wait -PassThru
+          $p1 = Start-Process -FilePath ".\build-win\Release\hef-launcher.exe" -ArgumentList @("--headless-frames", "3", "--require-sig", "--pubkey", "x86_64-artifacts\ci_release.pub", "x86_64-artifacts\hef-showcase.hef") -Wait -PassThru
           if ($p1.ExitCode -ne 0) { exit $p1.ExitCode }
           $p2 = Start-Process -FilePath ".\build-win\Release\hef-launcher.exe" -ArgumentList @("--inspect", "--headless-frames", "3", "x86_64-artifacts\hef-showcase.hef") -Wait -PassThru
           if ($p2.ExitCode -ne 0) { exit $p2.ExitCode }
@@ -599,6 +669,6 @@ jobs:
               $makensis = (Get-Command makensis).Source
             }
           }
-          & $makensis /DHEF_VERSION=0.1.0 /DHEF_STAGE_DIR="$PWD\stage-win" /DHEF_OUT_FILE="$PWD\dist-win\HEF-Desktop-0.1.0-windows-x64-setup.exe" installer\windows\hef-desktop.nsi
+          & $makensis /DHEF_VERSION=0.2.0 /DHEF_STAGE_DIR="$PWD\stage-win" /DHEF_OUT_FILE="$PWD\dist-win\HEF-Desktop-0.2.0-windows-x64-setup.exe" installer\windows\hef-desktop.nsi
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          Get-Item dist-win\HEF-Desktop-0.1.0-windows-x64-setup.exe
+          Get-Item dist-win\HEF-Desktop-0.2.0-windows-x64-setup.exe

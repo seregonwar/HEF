@@ -6,8 +6,10 @@
  */
 #include "hef/vm.h"
 
+#include "fastci/hash.h"
 #include "fastci/os.h"
 #include "hef/asm_kernels.h"
+#include "json_pal.h"
 
 #include <limits.h>
 #include <stdio.h>
@@ -17,6 +19,7 @@
 #define HEF_VM_MAX_DEPTH        512U
 #define HEF_VM_MAX_TOTAL_FRAME  (8U * 1024U * 1024U)
 #define HEF_VM_MAX_STDOUT       (4U * 1024U * 1024U)
+#define HEF_VM_MAX_KV_ENTRIES   64U
 
 typedef struct {
     const hef_hla_prog_t *prog;
@@ -35,6 +38,12 @@ typedef struct {
     char                 *out_buf;
     size_t                out_len;
     size_t                out_cap;
+
+    /* Sandboxed per-app persistent KV store (SDK ABI v1.2) */
+    bool                  kv_loaded;
+    uint32_t              kv_count;
+    int64_t               kv_keys[HEF_VM_MAX_KV_ENTRIES];
+    int64_t               kv_vals[HEF_VM_MAX_KV_ENTRIES];
 
     /* Optional GUI window state (initialized lazily on HEF_SDK_UI_OPEN) */
     bool                  ui_used;
@@ -73,6 +82,120 @@ static void vm_emit_bytes(hef_vm_t *vm, const char *data, size_t len) {
         (void)fwrite(data, 1U, len, stdout);
         (void)fflush(stdout);
     }
+}
+
+static int64_t vm_wall_time_ms(void) {
+    return fci_wall_time_ms();
+}
+
+static bool vm_kv_build_path(const hef_vm_t *vm, char out_path[FCI_MAX_PATH]) {
+    if (vm->opts == NULL || vm->opts->state_dir == NULL || vm->opts->state_dir[0] == '\0') {
+        return false;
+    }
+    const char *app_id = "hef.anonymous";
+    if (vm->opts->container != NULL && vm->opts->container->app_id[0] != '\0') {
+        app_id = vm->opts->container->app_id;
+    } else if (vm->opts->host_meta.app_id[0] != '\0') {
+        app_id = vm->opts->host_meta.app_id;
+    }
+    fci_digest_t dig;
+    fci_blake3_hash((const uint8_t *)app_id, strlen(app_id), &dig);
+    char hex[FCI_BLAKE3_HEX_LEN + 1U];
+    fci_digest_to_hex(&dig, hex);
+    char fname[64];
+    snprintf(fname, sizeof(fname), "%.32s.json", hex);
+    return fci_path_join(out_path, FCI_MAX_PATH, vm->opts->state_dir, fname) == FCI_OK;
+}
+
+static void vm_kv_ensure_loaded(hef_vm_t *vm) {
+    if (vm->kv_loaded) return;
+    vm->kv_loaded = true;
+    vm->kv_count  = 0U;
+
+    char path[FCI_MAX_PATH];
+    if (!vm_kv_build_path(vm, path)) return;
+
+    uint8_t  *buf = NULL;
+    size_t    len = 0U;
+    fci_err_t ferr;
+    memset(&ferr, 0, sizeof(ferr));
+    if (fci_read_file(path, 256U * 1024U, &buf, &len, &ferr) != FCI_OK) {
+        return;
+    }
+
+    JsonArena *ja = json_arena_create(NULL, 32U * 1024U);
+    if (ja != NULL) {
+        JsonError jerr = JSON_OK;
+        JsonValue *root = json_parse(ja, (const char *)buf, len, &jerr);
+        if (root != NULL && jerr == JSON_OK && json_is_object(root)) {
+            JsonValue *entries = NULL;
+            if (json_obj_get(root, "entries", &entries) == JSON_OK &&
+                json_is_array(entries)) {
+                for (uint32_t i = 0U; i < HEF_VM_MAX_KV_ENTRIES; ++i) {
+                    JsonValue *item = NULL;
+                    if (json_arr_get(entries, i, &item) != JSON_OK) break;
+                    if (!json_is_object(item)) continue;
+                    JsonValue *jk = NULL;
+                    JsonValue *jv = NULL;
+                    int64_t kv_k = 0;
+                    int64_t kv_v = 0;
+                    if (json_obj_get(item, "k", &jk) == JSON_OK &&
+                        json_obj_get(item, "v", &jv) == JSON_OK &&
+                        json_get_int(jk, &kv_k) == JSON_OK &&
+                        json_get_int(jv, &kv_v) == JSON_OK) {
+                        vm->kv_keys[vm->kv_count] = kv_k;
+                        vm->kv_vals[vm->kv_count] = kv_v;
+                        vm->kv_count++;
+                    }
+                }
+            }
+        }
+        json_arena_destroy(ja);
+    }
+    free(buf);
+}
+
+static bool vm_kv_flush(const hef_vm_t *vm) {
+    char path[FCI_MAX_PATH];
+    if (!vm_kv_build_path(vm, path)) {
+        return true; /* In-memory only when state_dir is unset */
+    }
+    fci_err_t ferr;
+    memset(&ferr, 0, sizeof(ferr));
+    if (fci_mkdir_p(vm->opts->state_dir, &ferr) != FCI_OK) {
+        return false;
+    }
+    JsonArena *ja = json_arena_create(NULL, 32U * 1024U);
+    if (ja == NULL) return false;
+
+    JsonValue *root = json_make_object(ja);
+    const char *app_id = (vm->opts->container != NULL && vm->opts->container->app_id[0] != '\0')
+                             ? vm->opts->container->app_id
+                             : vm->opts->host_meta.app_id;
+    (void)json_obj_setz(root, ja, "schema", json_make_stringz(ja, "hef.kv.v1"));
+    (void)json_obj_setz(root, ja, "app_id", json_make_stringz(ja, app_id));
+
+    JsonValue *arr = json_make_array(ja);
+    for (uint32_t i = 0U; i < vm->kv_count; ++i) {
+        JsonValue *it = json_make_object(ja);
+        (void)json_obj_setz(it, ja, "k", json_make_int(ja, vm->kv_keys[i]));
+        (void)json_obj_setz(it, ja, "v", json_make_int(ja, vm->kv_vals[i]));
+        (void)json_arr_push(arr, ja, it);
+    }
+    (void)json_obj_setz(root, ja, "entries", arr);
+
+    char  *jtxt = NULL;
+    size_t jlen = 0U;
+    JsonWriteOpts wopts;
+    memset(&wopts, 0, sizeof(wopts));
+    wopts.trailing_nl = true;
+    JsonError jerr = json_write_arena(root, ja, &jtxt, &jlen, &wopts);
+    bool ok = false;
+    if (jerr == JSON_OK && jtxt != NULL) {
+        ok = (fci_write_file_atomic(path, jtxt, jlen, 0600U, &ferr) == FCI_OK);
+    }
+    json_arena_destroy(ja);
+    return ok;
 }
 
 static uint32_t vm_rd32(const uint8_t *p) {
@@ -308,12 +431,14 @@ static hef_status_t vm_handle_hostcall(hef_vm_t *vm, int64_t id, int64_t regs[HE
             const hef_ui_host_meta_t *m = &vm->opts->host_meta;
             const char *txt = "";
             switch ((hef_ui_host_field_t)regs[2]) {
-            case HEF_UI_HOST_OS_ARCH: txt = m->os_arch_label; break;
-            case HEF_UI_HOST_CACHE:   txt = m->cache_label; break;
-            case HEF_UI_HOST_BLAKE3:  txt = m->blake3_short; break;
-            case HEF_UI_HOST_APP_ID:  txt = m->app_id; break;
-            case HEF_UI_HOST_RUNTIME: txt = m->runtime_label; break;
-            default:                  txt = ""; break;
+            case HEF_UI_HOST_OS_ARCH:   txt = m->os_arch_label; break;
+            case HEF_UI_HOST_CACHE:     txt = m->cache_label; break;
+            case HEF_UI_HOST_BLAKE3:    txt = m->blake3_short; break;
+            case HEF_UI_HOST_APP_ID:    txt = m->app_id; break;
+            case HEF_UI_HOST_RUNTIME:   txt = m->runtime_label; break;
+            case HEF_UI_HOST_SIGNATURE: txt = m->sig_label; break;
+            case HEF_UI_HOST_RESOURCE0: txt = m->res0_label; break;
+            default:                    txt = ""; break;
             }
             hef_ui_fb_text_z(&vm->fb, (int32_t)regs[0], (int32_t)regs[1],
                              txt, (uint32_t)regs[3], (int32_t)regs[4]);
@@ -345,6 +470,121 @@ static hef_status_t vm_handle_hostcall(hef_vm_t *vm, int64_t id, int64_t regs[HE
         }
         regs[0] = 0;
         return HEF_OK;
+
+    /* ---- SDK ABI v1.2 Hostcalls (Wall-Clock, HRES Resources, Sandboxed KV, Ed25519 Info) ---- */
+    case HEF_SDK_TIME_MS:
+        regs[0] = vm_wall_time_ms();
+        return HEF_OK;
+
+    case HEF_SDK_RES_COUNT:
+        if (vm->opts != NULL && vm->opts->container != NULL) {
+            regs[0] = (int64_t)vm->opts->container->res_count;
+        } else {
+            regs[0] = 0;
+        }
+        return HEF_OK;
+
+    case HEF_SDK_RES_SIZE: {
+        if (vm->opts == NULL || vm->opts->container == NULL || regs[0] < 0) {
+            regs[0] = -1;
+            return HEF_OK;
+        }
+        size_t rlen = 0U;
+        if (!hef_res_get_entry(vm->opts->container, (uint32_t)regs[0], NULL, &rlen, NULL)) {
+            regs[0] = -1;
+        } else {
+            regs[0] = (int64_t)rlen;
+        }
+        return HEF_OK;
+    }
+
+    case HEF_SDK_RES_READ: {
+        if (vm->opts == NULL || vm->opts->container == NULL ||
+            regs[0] < 0 || regs[1] < 0 || regs[2] < 0 || regs[3] < 0) {
+            regs[0] = -1;
+            return HEF_OK;
+        }
+        const uint8_t *rdata = NULL;
+        size_t         rlen  = 0U;
+        if (!hef_res_get_entry(vm->opts->container, (uint32_t)regs[0],
+                               &rdata, &rlen, NULL)) {
+            regs[0] = -1;
+            return HEF_OK;
+        }
+        uint64_t roff = (uint64_t)regs[1];
+        uint64_t sdst = (uint64_t)regs[2];
+        uint64_t req  = (uint64_t)regs[3];
+        if (roff >= (uint64_t)rlen || sdst >= (uint64_t)HEF_SCRATCH_MEM_BYTES) {
+            regs[0] = 0;
+            return HEF_OK;
+        }
+        uint64_t avail_r = (uint64_t)rlen - roff;
+        uint64_t avail_s = (uint64_t)HEF_SCRATCH_MEM_BYTES - sdst;
+        uint64_t to_copy = req;
+        if (to_copy > avail_r) to_copy = avail_r;
+        if (to_copy > avail_s) to_copy = avail_s;
+        if (to_copy > 0U && rdata != NULL) {
+            memcpy(vm->scratch + (size_t)sdst, rdata + (size_t)roff, (size_t)to_copy);
+        }
+        regs[0] = (int64_t)to_copy;
+        return HEF_OK;
+    }
+
+    case HEF_SDK_KV_GET: {
+        vm_kv_ensure_loaded(vm);
+        int64_t key = regs[0];
+        int64_t def = regs[1];
+        for (uint32_t i = 0U; i < vm->kv_count; ++i) {
+            if (vm->kv_keys[i] == key) {
+                regs[0] = vm->kv_vals[i];
+                return HEF_OK;
+            }
+        }
+        regs[0] = def;
+        return HEF_OK;
+    }
+
+    case HEF_SDK_KV_SET: {
+        vm_kv_ensure_loaded(vm);
+        int64_t key = regs[0];
+        int64_t val = regs[1];
+        bool updated = false;
+        for (uint32_t i = 0U; i < vm->kv_count; ++i) {
+            if (vm->kv_keys[i] == key) {
+                vm->kv_vals[i] = val;
+                updated = true;
+                break;
+            }
+        }
+        if (!updated) {
+            if (vm->kv_count >= HEF_VM_MAX_KV_ENTRIES) {
+                regs[0] = -1;
+                return HEF_OK;
+            }
+            vm->kv_keys[vm->kv_count] = key;
+            vm->kv_vals[vm->kv_count] = val;
+            vm->kv_count++;
+        }
+        regs[0] = vm_kv_flush(vm) ? 0 : -1;
+        return HEF_OK;
+    }
+
+    case HEF_SDK_SIG_INFO: {
+        const hef_container_t *c = (vm->opts != NULL) ? vm->opts->container : NULL;
+        bool valid = (c != NULL && c->has_signature && c->signature_valid);
+        if (regs[0] == 0) {
+            regs[0] = valid ? 1 : 0;
+        } else if (regs[0] == 1 && valid) {
+            uint64_t fp = 0U;
+            for (int k = 0; k < 8; ++k) {
+                fp |= ((uint64_t)c->sig_pubkey[k] << (k * 8));
+            }
+            regs[0] = (int64_t)fp;
+        } else {
+            regs[0] = 0;
+        }
+        return HEF_OK;
+    }
 
     default:
         return hef_err_set(err, HEF_ERR_RUNTIME, "unknown hostcall %lld in VM", (long long)id);

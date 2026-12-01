@@ -37,7 +37,13 @@ static void cache_paths(const hef_cache_t *cache, const fci_digest_t *key,
     char rel_meta[128];
     char rel_bin[128];
     snprintf(rel_meta, sizeof(rel_meta), "hef-meta/%s.json", hex);
+#if defined(__APPLE__)
+    snprintf(rel_bin, sizeof(rel_bin), "bin/%s.macho", hex);
+#elif defined(_WIN32)
+    snprintf(rel_bin, sizeof(rel_bin), "bin/%s.exe", hex);
+#else
     snprintf(rel_bin, sizeof(rel_bin), "bin/%s.elf", hex);
+#endif
     (void)fci_path_join(meta_path, FCI_MAX_PATH, cache->root_dir, rel_meta);
     (void)fci_path_join(bin_path, FCI_MAX_PATH, cache->root_dir, rel_bin);
 }

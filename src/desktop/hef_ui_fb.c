@@ -418,4 +418,6 @@ void hef_ui_fill_host_meta(hef_ui_host_meta_t *meta,
     snprintf(meta->runtime_label, sizeof(meta->runtime_label),
              "HEF v%s | Canonical HLA%s",
              HEF_VERSION_STRING, HEF_IS_FILC ? " (Fil-C)" : "");
+    snprintf(meta->sig_label, sizeof(meta->sig_label), "UNSIGNED");
+    meta->res0_label[0] = '\0';
 }

@@ -1,6 +1,7 @@
 /* HEF - Host Runtime Execution Pipeline (Cold Translate + FastCi CAS Warm Reuse).
  * Copyright (c) 2026 Seregon. SPDX-License-Identifier: GPL-3.0-only
  */
+#include "hef/crypto.h"
 #include "hef/runtime.h"
 #include "hef/vm.h"
 
@@ -95,7 +96,7 @@ hef_status_t hef_runtime_run_file(const char *path,
 
     fci_blake3_hash(hef_bytes, hef_len, &res->hef_digest);
 
-    /* 2. Decode and strictly verify container + Fast Path Map + Canonical HLA */
+    /* 2. Decode and strictly verify container + Fast Path Map + Canonical HLA + Ed25519 signature */
     hef_container_t cont;
     hef_status_t st = hef_container_decode(hef_bytes, hef_len, &cont, err);
     free(hef_bytes);
@@ -104,15 +105,69 @@ hef_status_t hef_runtime_run_file(const char *path,
     }
     res->load_verify_ns = fci_now_ns() - t_load_start;
 
+    /* 2b. Enforce Ed25519 trust policy (--require-sig / --pubkey) */
+    if (eff.require_sig && !cont.has_signature) {
+        hef_container_free(&cont);
+        return hef_err_set(err, HEF_ERR_SIG,
+                           "unsigned HEF container rejected by --require-sig");
+    }
+    if (eff.has_expected_pubkey) {
+        if (!hef_container_matches_pubkey(&cont, eff.expected_pubkey)) {
+            hef_container_free(&cont);
+            return hef_err_set(err, HEF_ERR_SIG,
+                               "HEF container signature does not match expected Ed25519 public key");
+        }
+    }
+
+    res->signed_valid   = cont.has_signature && cont.signature_valid;
+    res->resource_count = cont.res_count;
+    if (cont.has_signature) {
+        memcpy(res->signer_pubkey, cont.sig_pubkey, HEF_ED25519_PUB_BYTES);
+        snprintf(res->signer, sizeof(res->signer), "%s", cont.sig_signer);
+        snprintf(res->sig_fingerprint, sizeof(res->sig_fingerprint), "%s", cont.sig_fingerprint);
+    }
+
     /* 3. Choose execution path:
-     *    - Linux CLI .hef (no HEF_CAP_UI, !force_vm): W^X static Linux ELF64 backend + FastCi CAS
-     *    - GUI .hef (all OSes), Windows/macOS CLI .hef, or force_vm: Canonical HLA VM + FastCi CAS */
-    bool has_ui = (cont.fpm.mandatory_caps & HEF_CAP_UI) != 0U;
-    bool use_vm = has_ui || eff.force_vm;
-#if !defined(__linux__)
+     *    - Linux x86_64/ARM64 CLI .hef (no VM-only hostcalls, !force_vm): W^X static ELF64 + CAS
+     *    - macOS Apple Silicon ARM64 CLI .hef (no VM-only hostcalls, !force_vm):
+     *        W^X MH_PIE Mach-O 64-bit with embedded SHA-256 ad-hoc LC_CODE_SIGNATURE + CAS
+     *    - GUI/Resources/KV/Sig .hef (all OSes), Windows/macOS x86_64, or force_vm:
+     *        Canonical HLA VM + FastCi CAS */
+    bool has_ui   = (cont.fpm.mandatory_caps & HEF_CAP_UI) != 0U;
+    bool needs_vm = has_ui || eff.force_vm ||
+                    ((cont.fpm.mandatory_caps & (HEF_CAP_RESOURCES | HEF_CAP_KV_STORE)) != 0U);
+    if (!needs_vm) {
+        for (uint32_t fi = 0U; fi < cont.prog.func_count && !needs_vm; ++fi) {
+            const hef_hla_func_t *fn = &cont.prog.funcs[fi];
+            for (uint32_t pc = 0U; pc < fn->inst_count; ++pc) {
+                if (fn->insts[pc].opcode == HLA_OP_HOSTCALL &&
+                    hef_sdk_call_needs_vm(fn->insts[pc].imm)) {
+                    needs_vm = true;
+                    break;
+                }
+            }
+        }
+    }
+
+    bool use_vm = needs_vm;
+    hef_exe_format_t exe_fmt = hef_host_exe_format();
+#if defined(__linux__)
+    /* Linux x86-64 and ARM64 execute natively via static W^X ELF64 */
+#elif defined(__APPLE__)
+    /* macOS Apple Silicon (ARM64) executes natively via W^X MH_PIE Mach-O 64-bit */
+    if (host_isa != HEF_ISA_AARCH64) {
+        use_vm = true;
+    }
+#elif defined(_WIN32)
+    /* Windows x64 executes natively via W^X DYNAMIC_BASE + NX_COMPAT PE32+ (.exe) */
+    if (host_isa != HEF_ISA_X86_64) {
+        use_vm = true;
+    }
+#else
     use_vm = true;
 #endif
-    res->used_vm = use_vm;
+    res->used_vm    = use_vm;
+    res->exe_format = exe_fmt;
 
     /* Compute deterministic composite cache key (Section 7.1) */
     uint64_t hw_feats = hef_detect_hw_features(host_isa, eff.profile);
@@ -122,7 +177,7 @@ hef_status_t hef_runtime_run_file(const char *path,
     kin.hla_major        = cont.format_major;
     kin.hla_minor        = cont.format_minor;
     kin.compiler_version = "hef/" HEF_VERSION_STRING;
-    kin.backend_version  = use_vm ? "hef-vm-v1" : hef_backend_version_str(host_isa);
+    kin.backend_version  = use_vm ? "hef-vm-v1" : hef_backend_version_str_ex(host_isa, exe_fmt);
     kin.target_isa       = host_isa;
     kin.cpu_features     = hw_feats;
     kin.os_abi           = fci_os_host_name();
@@ -201,13 +256,44 @@ hef_status_t hef_runtime_run_file(const char *path,
             }
         }
 
+        char state_dir[FCI_MAX_PATH];
+        state_dir[0] = '\0';
+        (void)fci_path_join(state_dir, sizeof(state_dir), eff.cache_dir, "state");
+
         hef_vm_opts_t vopts;
         memset(&vopts, 0, sizeof(vopts));
         vopts.capture_output  = eff.capture_output;
         vopts.timeout_ms      = has_ui ? (opts != NULL ? opts->timeout_ms : 0ULL) : eff.timeout_ms;
         vopts.headless_frames = eff.headless_frames;
         vopts.ui_backend      = eff.ui_backend;
+        vopts.container       = &cont;
+        vopts.state_dir       = state_dir;
         hef_ui_fill_host_meta(&vopts.host_meta, cont.app_id, &res->hef_digest, res->cache_hit);
+        if (cont.has_signature && cont.signature_valid) {
+            snprintf(vopts.host_meta.sig_label, sizeof(vopts.host_meta.sig_label),
+                     "ED25519 OK: %s (%.12s)",
+                     cont.sig_signer[0] != '\0' ? cont.sig_signer : "verified",
+                     cont.sig_fingerprint);
+        }
+        if (cont.res_count > 0U) {
+            const uint8_t *r0 = NULL;
+            size_t         r0_len = 0U;
+            if (hef_res_get_entry(&cont, 0U, &r0, &r0_len, NULL) &&
+                r0 != NULL && r0_len > 0U) {
+                size_t cp = r0_len < (sizeof(vopts.host_meta.res0_label) - 1U)
+                                ? r0_len
+                                : (sizeof(vopts.host_meta.res0_label) - 1U);
+                size_t out_i = 0U;
+                for (size_t k = 0U; k < cp; ++k) {
+                    char ch = (char)r0[k];
+                    if (ch == '\r' || ch == '\n') break;
+                    if ((unsigned char)ch >= 32U && (unsigned char)ch < 127U) {
+                        vopts.host_meta.res0_label[out_i++] = ch;
+                    }
+                }
+                vopts.host_meta.res0_label[out_i] = '\0';
+            }
+        }
 
         hef_vm_result_t vres;
         uint64_t t_ex = fci_now_ns();
@@ -286,11 +372,12 @@ hef_status_t hef_runtime_run_file(const char *path,
         }
     }
 
-    /* 5. Cold Path: translate Canonical HLA -> W^X native ELF64 and store in FastCi CAS */
+    /* 5. Cold Path: translate Canonical HLA -> W^X native binary (ELF64 / Mach-O64) & cache */
     if (!res->cache_hit) {
         uint64_t t_tr = fci_now_ns();
         hef_native_artifact_t art;
-        st = hef_backend_compile(host_isa, &cont.prog, &cont.fpm, eff.profile, &art, err);
+        st = hef_backend_compile_ex(host_isa, exe_fmt, &cont.prog, &cont.fpm,
+                                    eff.profile, &art, err);
         res->translate_ns = fci_now_ns() - t_tr;
         if (st != HEF_OK) {
             hef_container_free(&cont);
@@ -322,12 +409,15 @@ hef_status_t hef_runtime_run_file(const char *path,
             }
         } else {
             const char *tmp_root = hef_temp_dir();
-            snprintf(exec_path, sizeof(exec_path), "%s/hef-exec-%llu.elf",
-                     tmp_root, (unsigned long long)fci_now_ns());
+            const char *ext = (exe_fmt == HEF_EXE_MACHO64) ? "macho"
+                            : (exe_fmt == HEF_EXE_PE64)    ? "exe"
+                                                           : "elf";
+            snprintf(exec_path, sizeof(exec_path), "%s/hef-exec-%llu.%s",
+                     tmp_root, (unsigned long long)fci_now_ns(), ext);
             if (fci_write_file_atomic(exec_path, art.elf_bytes, art.elf_len, 0700U, &ferr) != FCI_OK) {
                 hef_native_artifact_free(&art);
                 hef_container_free(&cont);
-                return hef_err_set(err, HEF_ERR_IO, "failed staging temp ELF64: %s", ferr.msg);
+                return hef_err_set(err, HEF_ERR_IO, "failed staging temp native binary: %s", ferr.msg);
             }
             hef_native_artifact_free(&art);
             temp_exec = true;
@@ -415,8 +505,19 @@ hef_status_t hef_run_result_to_json(const hef_run_result_t *res,
     (void)json_obj_setz(root, ja, "hef_version", json_make_stringz(ja, HEF_VERSION_STRING));
     (void)json_obj_setz(root, ja, "filc_runtime", json_make_bool(ja, HEF_IS_FILC != 0));
     (void)json_obj_setz(root, ja, "host_isa", json_make_stringz(ja, hef_isa_name(res->host_isa)));
-    (void)json_obj_setz(root, ja, "execution_mode",
-                        json_make_stringz(ja, res->used_vm ? "canonical-vm" : "native-elf64"));
+    const char *exec_mode = res->used_vm
+                                ? "canonical-vm"
+                                : (res->exe_format == HEF_EXE_MACHO64
+                                       ? "native-macho64"
+                                       : (res->exe_format == HEF_EXE_PE64
+                                              ? "native-pe64"
+                                              : "native-elf64"));
+    (void)json_obj_setz(root, ja, "execution_mode", json_make_stringz(ja, exec_mode));
+    (void)json_obj_setz(root, ja, "signed", json_make_bool(ja, res->signed_valid));
+    if (res->signed_valid) {
+        (void)json_obj_setz(root, ja, "signer", json_make_stringz(ja, res->signer));
+    }
+    (void)json_obj_setz(root, ja, "resource_count", json_make_int(ja, (int64_t)res->resource_count));
     (void)json_obj_setz(root, ja, "ui_used", json_make_bool(ja, res->ui_used));
     (void)json_obj_setz(root, ja, "ui_frames_rendered",
                         json_make_int(ja, (int64_t)res->ui_frames_rendered));

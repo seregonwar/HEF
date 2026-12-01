@@ -10,7 +10,7 @@ Unicode true
 !include "WinMessages.nsh"
 
 !ifndef HEF_VERSION
-  !define HEF_VERSION "0.1.0"
+  !define HEF_VERSION "0.2.0"
 !endif
 !ifndef HEF_STAGE_DIR
   !define HEF_STAGE_DIR "."

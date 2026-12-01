@@ -80,7 +80,11 @@ Every program is verified both before packaging into `.hef` and on decode inside
 
 Programs written against `include/hef/sdk.h` compile cleanly with **both** `hef compile` (via HEF's built-in C frontend `src/compiler/c_frontend.c`) and native compilers (`gcc -O2 -Iinclude`, `clang -O2 -Iinclude`) to verify byte-exact cross-architecture parity:
 
-- **I/O & Lifecycle**: `hef_print_str`, `hef_print_i64`, `hef_print_u64`, `hef_print_hex64`, `hef_print_f32_bits`, `hef_print_nl`, `hef_exit`
+- **I/O & Lifecycle**: `hef_print_str`, `hef_print_i64`, `hef_print_u64`, `hef_clock_ns`, `hef_time_ms`, `hef_exit`
 - **Portable Math / Superset Primitives**: `hef_min_i64`, `hef_max_i64`, `hef_madd_i64`, `hef_f32_from_int`, `hef_f32_to_bits`, `hef_bits_to_f32`
-- **Scratch Memory**: `hef_scratch_store64`, `hef_scratch_load64`, `hef_scratch_store32`, `hef_scratch_load32`, `hef_scratch_zero`
+- **Scratch Memory**: `hef_mem_store64`, `hef_mem_load64`, `hef_mem_store32`, `hef_mem_load32`, `hef_mem_store_f32_bits`
 - **4-Wide SIMD (Memory-Backed)**: `hef_vec4_add_mem`, `hef_vec4_mul_mem`, `hef_vec4_fma_mem`, `hef_vec4_dot_mem`
+- **Portable Desktop GUI (SDK ABI v1.1)**: `hef_ui_open`, `hef_ui_poll`, `hef_ui_mouse_packed`, `hef_ui_clear`, `hef_ui_rect`, `hef_ui_circle`, `hef_ui_line`, `hef_ui_text`, `hef_ui_text_i64`, `hef_ui_text_host`, `hef_ui_present`, `hef_ui_close`, `hef_host_info`
+- **Resources, Sandboxed KV & Signature Introspection (SDK ABI v1.2)**: `hef_res_count`, `hef_res_size`, `hef_res_read`, `hef_kv_get`, `hef_kv_set`, `hef_sig_info`
+
+The built-in portable C frontend (`src/compiler/c_frontend.c`) supports `static` helper functions (up to 6 parameters), `if`/`else`, `for`, `while`, `do`/`while`, `switch`/`case`/`default`, `break`/`continue`, ternary `?:`, bitwise/shift/arithmetic operators, and integer casts, lowered through the Canonical HLA optimizer (algebraic identity simplification, constant-branch folding, and NOP compaction).

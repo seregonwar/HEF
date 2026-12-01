@@ -16,6 +16,9 @@
 
 #define HEF_CONTAINER_FLAG_HAS_RESOURCES 0x00000001U
 #define HEF_CONTAINER_FLAG_WAS_SUPERSET  0x00000002U
+#define HEF_CONTAINER_FLAG_SIGNED        0x00000004U
+#define HEF_RES_HEADER_SIZE              16U
+#define HEF_RES_ENTRY_SIZE               88U
 
 static void wr_u16(uint8_t *p, uint16_t v) {
     p[0] = (uint8_t)(v & 0xFFU);
@@ -64,9 +67,114 @@ void hef_container_free(hef_container_t *c) {
     }
     free(c->manifest_json);
     free(c->resources_slz);
+    free(c->res_entries);
     hef_fpm_free(&c->fpm);
     hef_hla_prog_free(&c->prog);
     memset(c, 0, sizeof(*c));
+}
+
+/* Compute canonical 64-byte signing message over all non-signature sections + header metadata */
+static void compute_signing_payload(const hef_section_desc_t *secs, uint32_t sec_cnt,
+                                    uint16_t format_major, uint16_t format_minor,
+                                    uint32_t flags, uint32_t entry_func,
+                                    uint8_t out_msg[64]) {
+    hef_section_desc_t sorted[HEF_MAX_SECTIONS];
+    uint32_t n = 0U;
+    for (uint32_t i = 0; i < sec_cnt && n < HEF_MAX_SECTIONS; ++i) {
+        if (secs[i].type != HEF_SEC_SIGNATURE) {
+            sorted[n++] = secs[i];
+        }
+    }
+    /* Insertion sort by section type for canonical ordering */
+    for (uint32_t i = 1U; i < n; ++i) {
+        hef_section_desc_t key = sorted[i];
+        uint32_t j = i;
+        while (j > 0U && sorted[j - 1U].type > key.type) {
+            sorted[j] = sorted[j - 1U];
+            --j;
+        }
+        sorted[j] = key;
+    }
+
+    uint8_t rec_buf[HEF_MAX_SECTIONS * 52U];
+    size_t  rec_len = 0U;
+    for (uint32_t i = 0; i < n; ++i) {
+        uint8_t *p = rec_buf + rec_len;
+        wr_u32(p + 0U,  sorted[i].type);
+        wr_u32(p + 4U,  sorted[i].flags);
+        wr_u32(p + 8U,  sorted[i].version);
+        wr_u64(p + 12U, sorted[i].size);
+        memcpy(p + 20U, sorted[i].blake3.bytes, FCI_BLAKE3_OUT_LEN);
+        rec_len += 52U;
+    }
+
+    fci_digest_t sec_root;
+    fci_blake3_hash(rec_buf, rec_len, &sec_root);
+
+    static const uint8_t k_domain[16] = {
+        'H','E','F','-','S','I','G','-','V','1', 0, 0, 0, 0, 0, 0
+    };
+    memcpy(out_msg + 0U, k_domain, 16U);
+    memcpy(out_msg + 16U, sec_root.bytes, 32U);
+    wr_u32(out_msg + 48U, entry_func);
+    wr_u16(out_msg + 52U, format_major);
+    wr_u16(out_msg + 54U, format_minor);
+    wr_u32(out_msg + 56U, flags & ~HEF_CONTAINER_FLAG_SIGNED);
+    wr_u32(out_msg + 60U, 0U);
+}
+
+static hef_status_t parse_hres_bundle(const uint8_t *buf, size_t len,
+                                      hef_resource_entry_t **out_entries,
+                                      uint32_t *out_count,
+                                      hef_err_t *err) {
+    *out_entries = NULL;
+    *out_count   = 0U;
+    if (len < HEF_RES_HEADER_SIZE || rd_u32(buf + 0U) != HEF_RES_MAGIC) {
+        return HEF_OK; /* Legacy raw .slz resource archive */
+    }
+    uint32_t ver = rd_u32(buf + 4U);
+    uint32_t cnt = rd_u32(buf + 8U);
+    if (ver != 1U) {
+        return hef_err_set(err, HEF_ERR_FORMAT, "unsupported HRES resource version %u", ver);
+    }
+    if (cnt > HEF_MAX_RESOURCES) {
+        return hef_err_set(err, HEF_ERR_LIMIT, "HRES resource count %u exceeds max %u",
+                           cnt, HEF_MAX_RESOURCES);
+    }
+    if (cnt == 0U) {
+        return HEF_OK;
+    }
+    size_t table_end = HEF_RES_HEADER_SIZE + (size_t)cnt * HEF_RES_ENTRY_SIZE;
+    if (table_end > len) {
+        return hef_err_set(err, HEF_ERR_CORRUPT, "HRES resource table truncated");
+    }
+
+    hef_resource_entry_t *entries = (hef_resource_entry_t *)calloc(cnt, sizeof(*entries));
+    if (entries == NULL) {
+        return hef_err_set(err, HEF_ERR_NOMEM, "OOM parsing HRES resource entries");
+    }
+    for (uint32_t i = 0; i < cnt; ++i) {
+        const uint8_t *e = buf + HEF_RES_HEADER_SIZE + (size_t)i * HEF_RES_ENTRY_SIZE;
+        memcpy(entries[i].name, e, HEF_MAX_RES_NAME);
+        entries[i].name[HEF_MAX_RES_NAME - 1U] = '\0';
+        entries[i].offset = rd_u64(e + 64U);
+        entries[i].size   = rd_u64(e + 72U);
+        entries[i].crc32c = rd_u32(e + 80U);
+        if (entries[i].offset < (uint64_t)table_end ||
+            entries[i].offset > (uint64_t)len ||
+            entries[i].size > (uint64_t)len - entries[i].offset) {
+            free(entries);
+            return hef_err_set(err, HEF_ERR_CORRUPT, "HRES entry %u out of bounds", i);
+        }
+        uint32_t actual_crc = fci_crc32c(buf + entries[i].offset, (size_t)entries[i].size);
+        if (actual_crc != entries[i].crc32c) {
+            free(entries);
+            return hef_err_set(err, HEF_ERR_CORRUPT, "HRES entry %u CRC32C mismatch", i);
+        }
+    }
+    *out_entries = entries;
+    *out_count   = cnt;
+    return HEF_OK;
 }
 
 static hef_status_t build_manifest_json(const hef_hla_prog_t *prog,
@@ -356,6 +464,7 @@ hef_status_t hef_container_decode(const uint8_t *buf, size_t len,
     const uint8_t *sec_ro   = NULL; size_t sec_ro_len   = 0U;
     const uint8_t *sec_imp  = NULL; size_t sec_imp_len  = 0U;
     const uint8_t *sec_res  = NULL; size_t sec_res_len  = 0U;
+    const uint8_t *sec_sig  = NULL; size_t sec_sig_len  = 0U;
     uint32_t seen_mask = 0U;
 
     /* 3. Validate every section descriptor, bounds, overlaps, and per-section BLAKE3 */
@@ -371,7 +480,7 @@ hef_status_t hef_container_decode(const uint8_t *buf, size_t len,
         sd->uncompressed_size = sd->size;
         memcpy(sd->blake3.bytes, d + 32U, FCI_BLAKE3_OUT_LEN);
 
-        if (sd->type < HEF_SEC_MANIFEST || sd->type > HEF_SEC_RESOURCES) {
+        if (sd->type < HEF_SEC_MANIFEST || sd->type > HEF_SEC_SIGNATURE) {
             return hef_err_set(err, HEF_ERR_FORMAT, "unknown HEF section type %u", sd->type);
         }
         uint32_t bit = 1U << sd->type;
@@ -412,6 +521,7 @@ hef_status_t hef_container_decode(const uint8_t *buf, size_t len,
             case HEF_SEC_RODATA:        sec_ro   = buf + sd->offset; sec_ro_len   = (size_t)sd->size; break;
             case HEF_SEC_IMPORTS:       sec_imp  = buf + sd->offset; sec_imp_len  = (size_t)sd->size; break;
             case HEF_SEC_RESOURCES:     sec_res  = buf + sd->offset; sec_res_len  = (size_t)sd->size; break;
+            case HEF_SEC_SIGNATURE:     sec_sig  = buf + sd->offset; sec_sig_len  = (size_t)sd->size; break;
             default: break;
         }
     }
@@ -534,7 +644,7 @@ hef_status_t hef_container_decode(const uint8_t *buf, size_t len,
         return st;
     }
 
-    /* 7. Copy optional slibz resources */
+    /* 7. Copy optional resources & parse HRES index if present */
     if (sec_res != NULL && sec_res_len > 0U) {
         out->resources_slz = (uint8_t *)malloc(sec_res_len);
         if (out->resources_slz == NULL) {
@@ -543,8 +653,84 @@ hef_status_t hef_container_decode(const uint8_t *buf, size_t len,
         }
         memcpy(out->resources_slz, sec_res, sec_res_len);
         out->resources_len = sec_res_len;
+
+        st = parse_hres_bundle(out->resources_slz, out->resources_len,
+                               &out->res_entries, &out->res_count, err);
+        if (st != HEF_OK) {
+            hef_container_free(out);
+            return st;
+        }
     }
 
+    /* 8. Verify optional Ed25519 signature section (strict rejection if invalid) */
+    if (sec_sig != NULL) {
+        if (sec_sig_len != HEF_SIG_SECTION_BYTES) {
+            hef_container_free(out);
+            return hef_err_set(err, HEF_ERR_SIG,
+                               "HEF signature section has invalid size %zu (expected %u)",
+                               sec_sig_len, HEF_SIG_SECTION_BYTES);
+        }
+        if (rd_u32(sec_sig + 0U) != HEF_SIG_MAGIC ||
+            rd_u32(sec_sig + 4U) != HEF_SIG_ALG_ED25519) {
+            hef_container_free(out);
+            return hef_err_set(err, HEF_ERR_SIG, "unsupported HEF signature magic or algorithm");
+        }
+        out->has_signature = true;
+        memcpy(out->sig_pubkey, sec_sig + 12U, HEF_ED25519_PUB_BYTES);
+        memcpy(out->sig_bytes,  sec_sig + 44U, HEF_ED25519_SIG_BYTES);
+        memcpy(out->sig_signer, sec_sig + 108U, sizeof(out->sig_signer));
+        out->sig_signer[sizeof(out->sig_signer) - 1U] = '\0';
+
+        uint8_t fp_hash[HEF_SHA256_BYTES];
+        hef_sha256(out->sig_pubkey, HEF_ED25519_PUB_BYTES, fp_hash);
+        hef_hex_encode(fp_hash, 8U, out->sig_fingerprint);
+
+        uint8_t sig_msg[64];
+        compute_signing_payload(out->sections, out->section_count,
+                                out->format_major, out->format_minor,
+                                out->flags, out->entry_func, sig_msg);
+        if (!hef_ed25519_verify(sig_msg, sizeof(sig_msg), out->sig_pubkey, out->sig_bytes)) {
+            hef_container_free(out);
+            return hef_err_set(err, HEF_ERR_SIG,
+                               "HEF Ed25519 signature verification failed (tampered container)");
+        }
+        out->signature_valid = true;
+    } else if ((out->flags & HEF_CONTAINER_FLAG_SIGNED) != 0U) {
+        hef_container_free(out);
+        return hef_err_set(err, HEF_ERR_SIG,
+                           "HEF header claims SIGNED but signature section is missing");
+    }
+
+    return HEF_OK;
+}
+
+hef_status_t hef_container_write_file_ex(const char *path,
+                                         const hef_hla_prog_t *prog,
+                                         const uint8_t *resources_blob, size_t resources_len,
+                                         const char *security_policy,
+                                         fci_digest_t *out_digest,
+                                         hef_err_t *err) {
+    if (path == NULL || prog == NULL) {
+        return hef_err_set(err, HEF_ERR_INVAL, "NULL argument to hef_container_write_file_ex");
+    }
+    uint8_t *buf = NULL;
+    size_t   len = 0U;
+    hef_status_t st = hef_container_encode(prog, resources_blob, resources_len, security_policy,
+                                           &buf, &len, err);
+    if (st != HEF_OK) {
+        return st;
+    }
+    if (out_digest != NULL) {
+        fci_blake3_hash(buf, len, out_digest);
+    }
+    fci_err_t ferr;
+    memset(&ferr, 0, sizeof(ferr));
+    if (fci_write_file_atomic(path, buf, len, 0644U, &ferr) != FCI_OK) {
+        free(buf);
+        return hef_err_set(err, HEF_ERR_IO, "failed writing HEF container '%s': %s",
+                           path, ferr.msg);
+    }
+    free(buf);
     return HEF_OK;
 }
 
@@ -628,4 +814,345 @@ hef_status_t hef_container_read_file(const char *path,
     hef_status_t st = hef_container_decode(raw, len, out, err);
     free(raw);
     return st;
+}
+
+/* ============================================================================
+ * Indexed HRES Embedded Resource Bundles
+ * ============================================================================ */
+
+hef_status_t hef_res_pack_bundle(const hef_resource_input_t *items, uint32_t count,
+                                 uint8_t **out_buf, size_t *out_len,
+                                 hef_err_t *err) {
+    if (out_buf == NULL || out_len == NULL || (count > 0U && items == NULL)) {
+        return hef_err_set(err, HEF_ERR_INVAL, "NULL argument to hef_res_pack_bundle");
+    }
+    if (count > HEF_MAX_RESOURCES) {
+        return hef_err_set(err, HEF_ERR_LIMIT, "resource count %u exceeds max %u",
+                           count, HEF_MAX_RESOURCES);
+    }
+
+    size_t table_end = HEF_RES_HEADER_SIZE + (size_t)count * HEF_RES_ENTRY_SIZE;
+    size_t cur_off   = align8(table_end);
+    size_t offsets[HEF_MAX_RESOURCES];
+    for (uint32_t i = 0; i < count; ++i) {
+        if (items[i].name == NULL || items[i].name[0] == '\0') {
+            return hef_err_set(err, HEF_ERR_INVAL, "resource %u has empty name", i);
+        }
+        if (items[i].size > 0U && items[i].data == NULL) {
+            return hef_err_set(err, HEF_ERR_INVAL, "resource %u has NULL data", i);
+        }
+        if (items[i].size > HEF_MAX_CONTAINER_BYTES / 2U) {
+            return hef_err_set(err, HEF_ERR_LIMIT, "resource '%s' exceeds max size", items[i].name);
+        }
+        offsets[i] = cur_off;
+        cur_off = align8(cur_off + items[i].size);
+        if (cur_off > HEF_MAX_CONTAINER_BYTES / 2U) {
+            return hef_err_set(err, HEF_ERR_LIMIT, "total resource bundle size exceeds limit");
+        }
+    }
+
+    uint8_t *buf = (uint8_t *)calloc(1U, cur_off);
+    if (buf == NULL) {
+        return hef_err_set(err, HEF_ERR_NOMEM, "OOM allocating HRES resource bundle");
+    }
+
+    wr_u32(buf + 0U,  HEF_RES_MAGIC);
+    wr_u32(buf + 4U,  1U);
+    wr_u32(buf + 8U,  count);
+    wr_u32(buf + 12U, 0U);
+
+    for (uint32_t i = 0; i < count; ++i) {
+        uint8_t *e = buf + HEF_RES_HEADER_SIZE + (size_t)i * HEF_RES_ENTRY_SIZE;
+        size_t nlen = strlen(items[i].name);
+        if (nlen >= HEF_MAX_RES_NAME) nlen = HEF_MAX_RES_NAME - 1U;
+        memcpy(e, items[i].name, nlen);
+        wr_u64(e + 64U, (uint64_t)offsets[i]);
+        wr_u64(e + 72U, (uint64_t)items[i].size);
+        uint32_t crc = fci_crc32c(items[i].data != NULL ? items[i].data : (const uint8_t *)"",
+                                  items[i].size);
+        wr_u32(e + 80U, crc);
+        wr_u32(e + 84U, 0U);
+        if (items[i].size > 0U) {
+            memcpy(buf + offsets[i], items[i].data, items[i].size);
+        }
+    }
+
+    *out_buf = buf;
+    *out_len = cur_off;
+    return HEF_OK;
+}
+
+bool hef_res_get_entry(const hef_container_t *c, uint32_t index,
+                       const uint8_t **out_data, size_t *out_size,
+                       const char **out_name) {
+    if (c == NULL || c->resources_slz == NULL || c->res_entries == NULL ||
+        index >= c->res_count) {
+        return false;
+    }
+    const hef_resource_entry_t *e = &c->res_entries[index];
+    if (e->offset > (uint64_t)c->resources_len ||
+        e->size > (uint64_t)c->resources_len - e->offset) {
+        return false;
+    }
+    if (out_data != NULL) *out_data = c->resources_slz + e->offset;
+    if (out_size != NULL) *out_size = (size_t)e->size;
+    if (out_name != NULL) *out_name = e->name;
+    return true;
+}
+
+/* ============================================================================
+ * Ed25519 Container Code Signing & Key I/O
+ * ============================================================================ */
+
+hef_status_t hef_container_sign_bytes(const uint8_t *in_hef, size_t in_len,
+                                      const uint8_t sec_key[HEF_ED25519_SEC_BYTES],
+                                      const char *signer,
+                                      uint8_t **out_hef, size_t *out_len,
+                                      hef_err_t *err) {
+    if (in_hef == NULL || sec_key == NULL || out_hef == NULL || out_len == NULL) {
+        return hef_err_set(err, HEF_ERR_INVAL, "NULL argument to hef_container_sign_bytes");
+    }
+
+    /* Validate input container thoroughly before signing */
+    hef_container_t c;
+    hef_status_t st = hef_container_decode(in_hef, in_len, &c, err);
+    if (st != HEF_OK) {
+        return st;
+    }
+
+    /* Collect all non-SIGNATURE sections verbatim */
+    sec_input_t        secs[HEF_MAX_SECTIONS];
+    hef_section_desc_t descs[HEF_MAX_SECTIONS];
+    uint32_t           sec_cnt = 0U;
+    for (uint32_t i = 0; i < c.section_count; ++i) {
+        if (c.sections[i].type == HEF_SEC_SIGNATURE) {
+            continue;
+        }
+        if (sec_cnt >= HEF_MAX_SECTIONS - 1U) {
+            hef_container_free(&c);
+            return hef_err_set(err, HEF_ERR_LIMIT, "too many sections to append signature");
+        }
+        descs[sec_cnt] = c.sections[i];
+        secs[sec_cnt].type              = c.sections[i].type;
+        secs[sec_cnt].flags             = c.sections[i].flags;
+        secs[sec_cnt].version           = c.sections[i].version;
+        secs[sec_cnt].data              = in_hef + c.sections[i].offset;
+        secs[sec_cnt].size              = (size_t)c.sections[i].size;
+        secs[sec_cnt].uncompressed_size = (size_t)c.sections[i].size;
+        ++sec_cnt;
+    }
+
+    /* Compute canonical signing payload & Ed25519 signature */
+    uint8_t sig_msg[64];
+    compute_signing_payload(descs, sec_cnt, c.format_major, c.format_minor,
+                            c.flags, c.entry_func, sig_msg);
+
+    uint8_t sig_sec[HEF_SIG_SECTION_BYTES];
+    memset(sig_sec, 0, sizeof(sig_sec));
+    wr_u32(sig_sec + 0U, HEF_SIG_MAGIC);
+    wr_u32(sig_sec + 4U, HEF_SIG_ALG_ED25519);
+    wr_u32(sig_sec + 8U, 0U);
+    memcpy(sig_sec + 12U, sec_key + HEF_ED25519_SEED_BYTES, HEF_ED25519_PUB_BYTES);
+    hef_ed25519_sign(sig_msg, sizeof(sig_msg), sec_key, sig_sec + 44U);
+    if (signer != NULL && signer[0] != '\0') {
+        size_t slen = strlen(signer);
+        if (slen >= 63U) slen = 63U;
+        memcpy(sig_sec + 108U, signer, slen);
+    }
+
+    secs[sec_cnt].type              = HEF_SEC_SIGNATURE;
+    secs[sec_cnt].flags             = 0U;
+    secs[sec_cnt].version           = 1U;
+    secs[sec_cnt].data              = sig_sec;
+    secs[sec_cnt].size              = sizeof(sig_sec);
+    secs[sec_cnt].uncompressed_size = sizeof(sig_sec);
+    ++sec_cnt;
+
+    size_t dir_size = (size_t)sec_cnt * HEF_SECTION_DESC_SIZE;
+    size_t cur_off  = align8((size_t)HEF_HEADER_SIZE + dir_size);
+    size_t offsets[HEF_MAX_SECTIONS];
+    for (uint32_t i = 0; i < sec_cnt; ++i) {
+        offsets[i] = cur_off;
+        cur_off = align8(cur_off + secs[i].size);
+    }
+    size_t total_size = cur_off;
+
+    uint16_t fmaj  = c.format_major;
+    uint16_t fmin  = c.format_minor;
+    uint32_t flags = c.flags | HEF_CONTAINER_FLAG_SIGNED;
+    uint32_t entry = c.entry_func;
+    hef_container_free(&c);
+
+    if (total_size > HEF_MAX_CONTAINER_BYTES) {
+        return hef_err_set(err, HEF_ERR_LIMIT, "signed HEF container exceeds max size");
+    }
+
+    uint8_t *buf = (uint8_t *)calloc(1U, total_size);
+    if (buf == NULL) {
+        return hef_err_set(err, HEF_ERR_NOMEM, "OOM allocating signed HEF container");
+    }
+
+    for (uint32_t i = 0; i < sec_cnt; ++i) {
+        uint8_t *d = buf + HEF_HEADER_SIZE + ((size_t)i * HEF_SECTION_DESC_SIZE);
+        fci_digest_t sdig;
+        fci_blake3_hash(secs[i].data != NULL ? secs[i].data : (const uint8_t *)"",
+                        secs[i].size, &sdig);
+        wr_u32(d + 0U,  secs[i].type);
+        wr_u32(d + 4U,  secs[i].flags);
+        wr_u32(d + 8U,  secs[i].version);
+        wr_u32(d + 12U, 0U);
+        wr_u64(d + 16U, (uint64_t)offsets[i]);
+        wr_u64(d + 24U, (uint64_t)secs[i].size);
+        memcpy(d + 32U, sdig.bytes, FCI_BLAKE3_OUT_LEN);
+        if (secs[i].size > 0U && secs[i].data != NULL) {
+            memcpy(buf + offsets[i], secs[i].data, secs[i].size);
+        }
+    }
+
+    fci_digest_t cdig;
+    fci_blake3_hash(buf + HEF_HEADER_SIZE, total_size - HEF_HEADER_SIZE, &cdig);
+
+    wr_u32(buf + 0U,  HEF_CONTAINER_MAGIC);
+    wr_u16(buf + 4U,  fmaj);
+    wr_u16(buf + 6U,  fmin);
+    wr_u32(buf + 8U,  flags);
+    wr_u32(buf + 12U, sec_cnt);
+    wr_u32(buf + 16U, entry);
+    wr_u32(buf + 20U, 0U);
+    wr_u64(buf + 24U, (uint64_t)total_size);
+    memcpy(buf + 32U, cdig.bytes, FCI_BLAKE3_OUT_LEN);
+
+    uint32_t hcrc = compute_header_crc32c(buf);
+    wr_u32(buf + 20U, hcrc);
+
+    *out_hef = buf;
+    *out_len = total_size;
+    return HEF_OK;
+}
+
+hef_status_t hef_container_sign_file(const char *in_path, const char *out_path,
+                                     const uint8_t sec_key[HEF_ED25519_SEC_BYTES],
+                                     const char *signer,
+                                     hef_err_t *err) {
+    if (in_path == NULL || out_path == NULL || sec_key == NULL) {
+        return hef_err_set(err, HEF_ERR_INVAL, "NULL argument to hef_container_sign_file");
+    }
+    uint8_t *raw = NULL;
+    size_t   len = 0U;
+    fci_err_t ferr;
+    memset(&ferr, 0, sizeof(ferr));
+    if (fci_read_file(in_path, HEF_MAX_CONTAINER_BYTES, &raw, &len, &ferr) != FCI_OK) {
+        return hef_err_set(err, HEF_ERR_IO, "failed reading '%s': %s", in_path, ferr.msg);
+    }
+
+    uint8_t *signed_buf = NULL;
+    size_t   signed_len = 0U;
+    hef_status_t st = hef_container_sign_bytes(raw, len, sec_key, signer,
+                                               &signed_buf, &signed_len, err);
+    free(raw);
+    if (st != HEF_OK) {
+        return st;
+    }
+
+    if (fci_write_file_atomic(out_path, signed_buf, signed_len, 0644U, &ferr) != FCI_OK) {
+        free(signed_buf);
+        return hef_err_set(err, HEF_ERR_IO, "failed writing signed '%s': %s", out_path, ferr.msg);
+    }
+    free(signed_buf);
+    return HEF_OK;
+}
+
+bool hef_container_matches_pubkey(const hef_container_t *c,
+                                  const uint8_t expected_pub[HEF_ED25519_PUB_BYTES]) {
+    if (c == NULL || expected_pub == NULL || !c->has_signature || !c->signature_valid) {
+        return false;
+    }
+    return hef_ct_memeq(c->sig_pubkey, expected_pub, HEF_ED25519_PUB_BYTES);
+}
+
+hef_status_t hef_key_save_hex(const char *path, const uint8_t *key, size_t key_len,
+                              const char *header_comment, hef_err_t *err) {
+    if (path == NULL || key == NULL || key_len == 0U || key_len > 128U) {
+        return hef_err_set(err, HEF_ERR_INVAL, "invalid arguments to hef_key_save_hex");
+    }
+    char hex[257];
+    hef_hex_encode(key, key_len, hex);
+    char buf[512];
+    int n = 0;
+    if (header_comment != NULL && header_comment[0] != '\0') {
+        n = snprintf(buf, sizeof(buf), "# %s\n%s\n", header_comment, hex);
+    } else {
+        n = snprintf(buf, sizeof(buf), "%s\n", hex);
+    }
+    hef_secure_zero(hex, sizeof(hex));
+    if (n <= 0 || (size_t)n >= sizeof(buf)) {
+        hef_secure_zero(buf, sizeof(buf));
+        return hef_err_set(err, HEF_ERR_FORMAT, "failed formatting key file");
+    }
+    uint32_t mode = (key_len == HEF_ED25519_SEC_BYTES) ? 0600U : 0644U;
+    fci_err_t ferr;
+    memset(&ferr, 0, sizeof(ferr));
+    fci_status_t fst = fci_write_file_atomic(path, (const uint8_t *)buf, (size_t)n, mode, &ferr);
+    hef_secure_zero(buf, sizeof(buf));
+    if (fst != FCI_OK) {
+        return hef_err_set(err, HEF_ERR_IO, "failed writing key file '%s': %s", path, ferr.msg);
+    }
+    return HEF_OK;
+}
+
+hef_status_t hef_key_load_hex(const char *path, uint8_t *out_key, size_t key_len,
+                              hef_err_t *err) {
+    if (path == NULL || out_key == NULL || key_len == 0U || key_len > 128U) {
+        return hef_err_set(err, HEF_ERR_INVAL, "invalid arguments to hef_key_load_hex");
+    }
+    uint8_t *raw = NULL;
+    size_t   len = 0U;
+    fci_err_t ferr;
+    memset(&ferr, 0, sizeof(ferr));
+    if (fci_read_file(path, 8192U, &raw, &len, &ferr) != FCI_OK) {
+        return hef_err_set(err, HEF_ERR_IO, "failed reading key file '%s': %s", path, ferr.msg);
+    }
+    char *txt = (char *)malloc(len + 1U);
+    if (txt == NULL) {
+        hef_secure_zero(raw, len);
+        free(raw);
+        return hef_err_set(err, HEF_ERR_NOMEM, "OOM reading key file");
+    }
+    memcpy(txt, raw, len);
+    txt[len] = '\0';
+    hef_secure_zero(raw, len);
+    free(raw);
+
+    /* Find first non-comment, non-blank line */
+    const char *p = txt;
+    bool ok = false;
+    while (*p != '\0') {
+        while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') ++p;
+        if (*p == '\0') break;
+        if (*p == '#') {
+            while (*p != '\0' && *p != '\n') ++p;
+            continue;
+        }
+        const char *line_start = p;
+        while (*p != '\0' && *p != '\r' && *p != '\n') ++p;
+        size_t llen = (size_t)(p - line_start);
+        char line[320];
+        if (llen < sizeof(line)) {
+            memcpy(line, line_start, llen);
+            line[llen] = '\0';
+            ok = hef_hex_decode(line, out_key, key_len);
+            hef_secure_zero(line, sizeof(line));
+        }
+        break;
+    }
+    hef_secure_zero(txt, len);
+    free(txt);
+
+    if (!ok) {
+        hef_secure_zero(out_key, key_len);
+        return hef_err_set(err, HEF_ERR_FORMAT,
+                           "key file '%s' does not contain a valid %zu-byte hex key",
+                           path, key_len);
+    }
+    return HEF_OK;
 }

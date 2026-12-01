@@ -1,0 +1,1 @@
+HEF v0.2.0 | ED25519 + HRES + KV + 3D CUBE

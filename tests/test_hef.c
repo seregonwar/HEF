@@ -4,6 +4,7 @@
 #include "hef/asm_kernels.h"
 #include "hef/backend.h"
 #include "hef/compiler.h"
+#include "hef/crypto.h"
 #include "hef/format.h"
 #include "hef/hla.h"
 #include "hef/runtime.h"
@@ -471,13 +472,17 @@ static void test_runtime_e2e_cache_parity_and_traps(void) {
               "warm hit stdout must be byte-identical to cold run");
     HEF_CHECK(fci_digest_eq(&cold.cache_key, &warm.cache_key), "cache key must match");
 
-    /* 5B. Cache tamper detection: corrupt cached binary (ELF64) or VM metadata */
+    /* 5B. Cache tamper detection: corrupt cached native binary (ELF64 / Mach-O64 / PE32+) or VM metadata */
     char key_hex[FCI_BLAKE3_HEX_LEN + 1];
     fci_digest_to_hex(&cold.cache_key, key_hex);
     char bin_rel[128];
     char bin_path[FCI_MAX_PATH];
     if (cold.used_vm) {
         (void)snprintf(bin_rel, sizeof(bin_rel), "hef-meta/%s.json", key_hex);
+    } else if (hef_host_os() == HEF_OS_MACOS) {
+        (void)snprintf(bin_rel, sizeof(bin_rel), "bin/%s.macho", key_hex);
+    } else if (hef_host_os() == HEF_OS_WINDOWS) {
+        (void)snprintf(bin_rel, sizeof(bin_rel), "bin/%s.exe", key_hex);
     } else {
         (void)snprintf(bin_rel, sizeof(bin_rel), "bin/%s.elf", key_hex);
     }
@@ -828,6 +833,668 @@ static void test_vm_parity_and_gui_headless(void) {
     (void)fci_remove_tree(tmpdir, NULL);
 }
 
+/* --------------------------------------------------------------------------
+ * 7. Pure-C11 Crypto: SHA-256/SHA-512 NIST & RFC 8032 Ed25519 Test Vectors
+ * -------------------------------------------------------------------------- */
+static void test_crypto_nist_and_rfc8032(void) {
+    /* 7A. FIPS 180-4 SHA-256 vectors ("", "abc") */
+    uint8_t dig256[HEF_SHA256_BYTES];
+    char    hex256[HEF_SHA256_BYTES * 2U + 1U];
+
+    hef_sha256((const uint8_t *)"", 0U, dig256);
+    hef_hex_encode(dig256, HEF_SHA256_BYTES, hex256);
+    HEF_CHECK(strcmp(hex256,
+                     "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855") == 0,
+              "SHA-256('') NIST vector mismatch");
+
+    hef_sha256((const uint8_t *)"abc", 3U, dig256);
+    hef_hex_encode(dig256, HEF_SHA256_BYTES, hex256);
+    HEF_CHECK(strcmp(hex256,
+                     "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad") == 0,
+              "SHA-256('abc') NIST vector mismatch");
+
+    /* 7B. FIPS 180-4 SHA-512 vectors ("", "abc") */
+    uint8_t dig512[HEF_SHA512_BYTES];
+    char    hex512[HEF_SHA512_BYTES * 2U + 1U];
+
+    hef_sha512((const uint8_t *)"", 0U, dig512);
+    hef_hex_encode(dig512, HEF_SHA512_BYTES, hex512);
+    HEF_CHECK(strcmp(hex512,
+                     "cf83e1357eefb8bdf1542850d66d8007d620e4050b5715dc83f4a921d36ce9ce"
+                     "47d0d13c5d85f2b0ff8318d2877eec2f63b931bd47417a81a538327af927da3e") == 0,
+              "SHA-512('') NIST vector mismatch");
+
+    hef_sha512((const uint8_t *)"abc", 3U, dig512);
+    hef_hex_encode(dig512, HEF_SHA512_BYTES, hex512);
+    HEF_CHECK(strcmp(hex512,
+                     "ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a"
+                     "2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f") == 0,
+              "SHA-512('abc') NIST vector mismatch");
+
+    /* 7C. RFC 8032 Section 7.1 Ed25519 Test Vectors 1, 2 & 3 */
+    static const struct {
+        const char *seed_hex;
+        const char *pub_hex;
+        const char *sig_hex;
+        uint8_t     msg[2];
+        size_t      msg_len;
+    } k_vecs[3] = {
+        {
+            "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60",
+            "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a",
+            "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e06522490155"
+            "5fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b",
+            { 0U, 0U }, 0U
+        },
+        {
+            "4ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb",
+            "3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c",
+            "92a009a9f0d4cab8720e820b5f642540a2b27b5416503f8fb3762223ebdb69da"
+            "085ac1e43e15996e458f3613d0f11d8c387b2eaeb4302aeeb00d291612bb0c00",
+            { 0x72U, 0U }, 1U
+        },
+        {
+            "c5aa8df43f9f837bedb7442f31dcb7b166d38535076f094b85ce3a2e0b4458f7",
+            "fc51cd8e6218a1a38da47ed00230f0580816ed13ba3303ac5deb911548908025",
+            "6291d657deec24024827e69c3abe01a30ce548a284743a445e3680d7db5ac3ac"
+            "18ff9b538d16f290ae67f760984dc6594a7c15e9716ed28dc027beceea1ec40a",
+            { 0xAFU, 0x82U }, 2U
+        }
+    };
+
+    for (size_t i = 0; i < 3U; ++i) {
+        uint8_t seed[HEF_ED25519_SEED_BYTES];
+        uint8_t pub[HEF_ED25519_PUB_BYTES];
+        uint8_t sec[HEF_ED25519_SEC_BYTES];
+        uint8_t sig[HEF_ED25519_SIG_BYTES];
+        char    got_pub[HEF_ED25519_PUB_BYTES * 2U + 1U];
+        char    got_sig[HEF_ED25519_SIG_BYTES * 2U + 1U];
+
+        HEF_CHECK(hef_hex_decode(k_vecs[i].seed_hex, seed, sizeof(seed)), "decode RFC 8032 seed");
+        hef_ed25519_keypair_from_seed(seed, pub, sec);
+        hef_hex_encode(pub, sizeof(pub), got_pub);
+        HEF_CHECK(strcmp(got_pub, k_vecs[i].pub_hex) == 0, "RFC 8032 public key mismatch");
+
+        hef_ed25519_sign(k_vecs[i].msg, k_vecs[i].msg_len, sec, sig);
+        hef_hex_encode(sig, sizeof(sig), got_sig);
+        HEF_CHECK(strcmp(got_sig, k_vecs[i].sig_hex) == 0, "RFC 8032 signature mismatch");
+
+        HEF_CHECK(hef_ed25519_verify(k_vecs[i].msg, k_vecs[i].msg_len, pub, sig),
+                  "RFC 8032 valid signature must verify");
+
+        /* Negative checks: bit-flip in signature and pubkey must fail */
+        sig[17] ^= 0x01U;
+        HEF_CHECK(!hef_ed25519_verify(k_vecs[i].msg, k_vecs[i].msg_len, pub, sig),
+                  "tampered Ed25519 signature must be rejected");
+        sig[17] ^= 0x01U;
+
+        pub[0] ^= 0x80U;
+        HEF_CHECK(!hef_ed25519_verify(k_vecs[i].msg, k_vecs[i].msg_len, pub, sig),
+                  "wrong Ed25519 public key must be rejected");
+        hef_secure_zero(sec, sizeof(sec));
+    }
+
+    /* 7D. Fresh CSPRNG Ed25519 keygen + sign + verify */
+    uint8_t rpub[HEF_ED25519_PUB_BYTES], rsec[HEF_ED25519_SEC_BYTES], rsig[HEF_ED25519_SIG_BYTES];
+    hef_err_t err;
+    hef_err_clear(&err);
+    HEF_CHECK(hef_ed25519_keygen(rpub, rsec, &err) == HEF_OK, "CSPRNG Ed25519 keygen");
+    static const uint8_t k_msg[] = "HEF v0.2.0 Ed25519 Container Signing";
+    hef_ed25519_sign(k_msg, sizeof(k_msg) - 1U, rsec, rsig);
+    HEF_CHECK(hef_ed25519_verify(k_msg, sizeof(k_msg) - 1U, rpub, rsig),
+              "CSPRNG Ed25519 signature must verify");
+    hef_secure_zero(rsec, sizeof(rsec));
+}
+
+/* --------------------------------------------------------------------------
+ * 8. Ed25519 Container Signing, HRES Resources, Sandboxed KV & C Frontend v0.2
+ * -------------------------------------------------------------------------- */
+static void test_ed25519_hres_kv_and_c_frontend_v020(void) {
+    char tmpdir[FCI_MAX_PATH];
+    char cachedir[FCI_MAX_PATH];
+    char app1_unsigned[FCI_MAX_PATH];
+    char app1_signed[FCI_MAX_PATH];
+    char app2_path[FCI_MAX_PATH];
+    char sec_path[FCI_MAX_PATH];
+    char pub_path[FCI_MAX_PATH];
+    make_temp_dir(tmpdir, "v020");
+    (void)fci_path_join(cachedir, sizeof(cachedir), tmpdir, "cache");
+    (void)fci_path_join(app1_unsigned, sizeof(app1_unsigned), tmpdir, "app1_u.hef");
+    (void)fci_path_join(app1_signed, sizeof(app1_signed), tmpdir, "app1_s.hef");
+    (void)fci_path_join(app2_path, sizeof(app2_path), tmpdir, "app2.hef");
+    (void)fci_path_join(sec_path, sizeof(sec_path), tmpdir, "release.key");
+    (void)fci_path_join(pub_path, sizeof(pub_path), tmpdir, "release.pub");
+
+    /* Program exercising do/while, switch/case, optimizer algebraic identities,
+     * HRES resource bundle read, Ed25519 sig_info, time_ms, and sandboxed KV store. */
+    static const char k_v020_src[] =
+        "#include \"hef/sdk.h\"\n"
+        "static int64_t calc_switch_dowhile(int64_t n) {\n"
+        "  int64_t acc = 0;\n"
+        "  int64_t i = 0;\n"
+        "  do {\n"
+        "    int64_t v = (i + 0) * 1;\n"
+        "    int64_t z = v ^ v;\n"
+        "    switch (i & 3) {\n"
+        "      case 0: acc += v + 10 + z; break;\n"
+        "      case 1: acc += v + 20; break;\n"
+        "      case 2: acc += v + 30; break;\n"
+        "      default: acc += v + 40; break;\n"
+        "    }\n"
+        "    i++;\n"
+        "  } while (i < n);\n"
+        "  return acc;\n"
+        "}\n"
+        "int main(void) {\n"
+        "  int64_t sw = calc_switch_dowhile(8);\n"
+        "  int64_t rc = hef_res_count();\n"
+        "  int64_t r0sz = (rc > 0) ? hef_res_size(0) : -1;\n"
+        "  int64_t got = (rc > 0) ? hef_res_read(0, 0, 4096, 8) : 0;\n"
+        "  int64_t w0 = hef_mem_load64(512);\n"
+        "  int64_t sig = hef_sig_info(0);\n"
+        "  int64_t tms = hef_time_ms();\n"
+        "  int64_t runs = hef_kv_get(1, 0) + 1;\n"
+        "  (void)hef_kv_set(1, runs);\n"
+        "  hef_print_i64(sw);\n"
+        "  hef_print_i64(rc);\n"
+        "  hef_print_i64(r0sz);\n"
+        "  hef_print_i64(got);\n"
+        "  hef_print_u64((uint64_t)w0);\n"
+        "  hef_print_i64(sig);\n"
+        "  hef_print_i64(tms > 0 ? 1 : 0);\n"
+        "  hef_print_i64(runs);\n"
+        "  return 0;\n"
+        "}\n";
+
+    hef_err_t err;
+    hef_err_clear(&err);
+    hef_compile_opts_t copts;
+    memset(&copts, 0, sizeof(copts));
+    copts.enable_opt = true;
+    copts.app_id     = "io.seregonwar.hef.test.app1";
+
+    hef_hla_prog_t prog1;
+    hef_opt_stats_t ostats;
+    memset(&ostats, 0, sizeof(ostats));
+    HEF_CHECK(hef_compile_c_source(k_v020_src, sizeof(k_v020_src) - 1U, &copts, &prog1, &ostats,
+                                   &err) == HEF_OK,
+              "compile v0.2.0 C source (do/while + switch + SDK v1.2)");
+    HEF_CHECK(ostats.insts_before >= ostats.insts_after, "optimizer reduced or preserved inst count");
+
+    /* Pack 2 indexed HRES resources */
+    static const uint8_t k_res0[8] = { 'H', 'E', 'F', 'R', 'E', 'S', '0', '1' };
+    static const uint8_t k_res1[]  = "second-embedded-payload";
+    hef_resource_input_t ritems[2];
+    ritems[0].name = "meta";
+    ritems[0].data = k_res0;
+    ritems[0].size = sizeof(k_res0);
+    ritems[1].name = "extra";
+    ritems[1].data = k_res1;
+    ritems[1].size = sizeof(k_res1) - 1U;
+
+    uint8_t *res_blob = NULL;
+    size_t   res_len  = 0U;
+    HEF_CHECK(hef_res_pack_bundle(ritems, 2U, &res_blob, &res_len, &err) == HEF_OK,
+              "pack HRES bundle");
+    HEF_CHECK(hef_container_write_file_ex(app1_unsigned, &prog1, res_blob, res_len,
+                                          "sandbox-default", NULL, &err) == HEF_OK,
+              "write unsigned app1.hef with HRES");
+
+    /* Verify capabilities include RESOURCES and KV_STORE */
+    hef_container_t c_u;
+    HEF_CHECK(hef_container_read_file(app1_unsigned, &c_u, NULL, &err) == HEF_OK,
+              "read unsigned app1.hef");
+    HEF_CHECK((c_u.fpm.mandatory_caps & HEF_CAP_RESOURCES) != 0ULL, "HEF_CAP_RESOURCES set");
+    HEF_CHECK((c_u.fpm.mandatory_caps & HEF_CAP_KV_STORE) != 0ULL, "HEF_CAP_KV_STORE set");
+    HEF_CHECK(c_u.res_count == 2U && !c_u.has_signature, "2 HRES entries, unsigned");
+    const uint8_t *r0p = NULL;
+    size_t r0l = 0U;
+    const char *r0n = NULL;
+    HEF_CHECK(hef_res_get_entry(&c_u, 0U, &r0p, &r0l, &r0n) && r0l == 8U &&
+              memcmp(r0p, k_res0, 8U) == 0 && strcmp(r0n, "meta") == 0,
+              "HRES entry 0 matches");
+    hef_container_free(&c_u);
+
+    /* Generate Ed25519 keypair, roundtrip key hex files, and sign container */
+    uint8_t pub1[HEF_ED25519_PUB_BYTES], sec1[HEF_ED25519_SEC_BYTES];
+    uint8_t pub2[HEF_ED25519_PUB_BYTES], sec2[HEF_ED25519_SEC_BYTES];
+    HEF_CHECK(hef_ed25519_keygen(pub1, sec1, &err) == HEF_OK, "keygen key1");
+    HEF_CHECK(hef_ed25519_keygen(pub2, sec2, &err) == HEF_OK, "keygen key2");
+    HEF_CHECK(hef_key_save_hex(sec_path, sec1, sizeof(sec1), "HEF ED25519 SECRET KEY", &err) == HEF_OK,
+              "save secret key hex");
+    HEF_CHECK(hef_key_save_hex(pub_path, pub1, sizeof(pub1), "HEF ED25519 PUBLIC KEY", &err) == HEF_OK,
+              "save public key hex");
+
+    uint8_t sec1_rd[HEF_ED25519_SEC_BYTES], pub1_rd[HEF_ED25519_PUB_BYTES];
+    HEF_CHECK(hef_key_load_hex(sec_path, sec1_rd, sizeof(sec1_rd), &err) == HEF_OK &&
+              hef_ct_memeq(sec1, sec1_rd, sizeof(sec1)),
+              "load secret key hex");
+    HEF_CHECK(hef_key_load_hex(pub_path, pub1_rd, sizeof(pub1_rd), &err) == HEF_OK &&
+              hef_ct_memeq(pub1, pub1_rd, sizeof(pub1)),
+              "load public key hex");
+
+    HEF_CHECK(hef_container_sign_file(app1_unsigned, app1_signed, sec1,
+                                      "Seregon Test Signer", &err) == HEF_OK,
+              "Ed25519 sign app1.hef");
+
+    /* Signed container verifies & matches pub1, rejects pub2 */
+    hef_container_t c_s;
+    HEF_CHECK(hef_container_read_file(app1_signed, &c_s, NULL, &err) == HEF_OK,
+              "decode signed app1.hef");
+    HEF_CHECK(c_s.has_signature && c_s.signature_valid, "Ed25519 signature valid");
+    HEF_CHECK(strcmp(c_s.sig_signer, "Seregon Test Signer") == 0, "signer string preserved");
+    HEF_CHECK(hef_container_matches_pubkey(&c_s, pub1), "matches signing pubkey");
+    HEF_CHECK(!hef_container_matches_pubkey(&c_s, pub2), "rejects unrelated pubkey");
+    hef_container_free(&c_s);
+
+    /* Tamper 1 bit in signed container -> must fail decode */
+    uint8_t *signed_raw = NULL;
+    size_t   signed_len = 0U;
+    fci_err_t ferr;
+    HEF_CHECK(fci_read_file(app1_signed, HEF_MAX_CONTAINER_BYTES, &signed_raw, &signed_len, &ferr) == FCI_OK,
+              "read signed file bytes");
+    signed_raw[signed_len - 10U] ^= 0x01U;
+    hef_container_t c_bad;
+    HEF_CHECK(hef_container_decode(signed_raw, signed_len, &c_bad, &err) != HEF_OK,
+              "tampered signed container must be rejected");
+    free(signed_raw);
+
+    /* Runtime enforcement: --require-sig rejects unsigned, accepts signed + matching pubkey, rejects wrong pubkey */
+    hef_run_opts_t ro;
+    memset(&ro, 0, sizeof(ro));
+    ro.cache_dir      = cachedir;
+    ro.capture_output = true;
+    ro.require_sig    = true;
+
+    hef_run_result_t r_rej;
+    HEF_CHECK(hef_runtime_run_file(app1_unsigned, &ro, &r_rej, &err) == HEF_ERR_SIG,
+              "--require-sig must reject unsigned .hef with HEF_ERR_SIG");
+    hef_run_result_free(&r_rej);
+
+    ro.has_expected_pubkey = true;
+    memcpy(ro.expected_pubkey, pub2, HEF_ED25519_PUB_BYTES);
+    HEF_CHECK(hef_runtime_run_file(app1_signed, &ro, &r_rej, &err) == HEF_ERR_SIG,
+              "--pubkey mismatch must fail with HEF_ERR_SIG");
+    hef_run_result_free(&r_rej);
+
+    /* Run signed app1 TWICE with matching pubkey -> verify KV persistence 1 -> 2 */
+    memcpy(ro.expected_pubkey, pub1, HEF_ED25519_PUB_BYTES);
+    hef_run_result_t r1, r2;
+    HEF_CHECK(hef_runtime_run_file(app1_signed, &ro, &r1, &err) == HEF_OK, "run signed app1 #1");
+    HEF_CHECK(hef_runtime_run_file(app1_signed, &ro, &r2, &err) == HEF_OK, "run signed app1 #2");
+    HEF_CHECK(r1.exit_code == 0 && r2.exit_code == 0, "app1 runs exit 0");
+    HEF_CHECK(r1.signed_valid && r1.resource_count == 2U, "result metadata reports signed + 2 res");
+
+    /* Expected: sw = sum_{i=0..7} (i + 10*(1+(i&3))) = 28 + 200 = 228;
+     * w0 = LE uint64("HEFRES01") = 0x3130534552464548 = 3544425731572450632 */
+    static const char k_exp1[] = "228\n2\n8\n8\n3544425731572450632\n1\n1\n1\n";
+    static const char k_exp2[] = "228\n2\n8\n8\n3544425731572450632\n1\n1\n2\n";
+    HEF_CHECK(r1.stdout_buf != NULL && strcmp(r1.stdout_buf, k_exp1) == 0,
+              "app1 run #1 stdout mismatch (switch/do-while/HRES/Ed25519/KV=1)");
+    HEF_CHECK(r2.stdout_buf != NULL && strcmp(r2.stdout_buf, k_exp2) == 0,
+              "app1 run #2 stdout mismatch (persistent KV=2)");
+    hef_run_result_free(&r1);
+    hef_run_result_free(&r2);
+
+    /* Compile a second app with DIFFERENT app_id using the SAME cache_dir -> KV must be isolated! */
+    copts.app_id = "io.seregonwar.hef.test.app2";
+    hef_hla_prog_t prog2;
+    HEF_CHECK(hef_compile_c_source(k_v020_src, sizeof(k_v020_src) - 1U, &copts, &prog2, NULL,
+                                   &err) == HEF_OK,
+              "compile app2");
+    HEF_CHECK(hef_container_write_file_ex(app2_path, &prog2, res_blob, res_len,
+                                          "sandbox-default", NULL, &err) == HEF_OK,
+              "write app2.hef");
+    hef_hla_prog_free(&prog2);
+
+    hef_run_opts_t ro2;
+    memset(&ro2, 0, sizeof(ro2));
+    ro2.cache_dir      = cachedir;
+    ro2.capture_output = true;
+    hef_run_result_t r_iso;
+    HEF_CHECK(hef_runtime_run_file(app2_path, &ro2, &r_iso, &err) == HEF_OK, "run app2");
+    static const char k_exp_iso[] = "228\n2\n8\n8\n3544425731572450632\n0\n1\n1\n";
+    HEF_CHECK(r_iso.stdout_buf != NULL && strcmp(r_iso.stdout_buf, k_exp_iso) == 0,
+              "app2 KV store must be isolated from app1 (runs==1, sig==0)");
+    hef_run_result_free(&r_iso);
+
+    free(res_blob);
+    hef_hla_prog_free(&prog1);
+    hef_secure_zero(sec1, sizeof(sec1));
+    hef_secure_zero(sec2, sizeof(sec2));
+    hef_secure_zero(sec1_rd, sizeof(sec1_rd));
+    (void)fci_remove_tree(tmpdir, NULL);
+}
+
+/* --------------------------------------------------------------------------
+ * 9. Apple Silicon ARM64 Mach-O 64-bit W^X Structure + Native macOS Execution
+ * -------------------------------------------------------------------------- */
+static uint32_t rd_u32be(const uint8_t *p) {
+    return ((uint32_t)p[0] << 24U) | ((uint32_t)p[1] << 16U) |
+           ((uint32_t)p[2] << 8U)  | (uint32_t)p[3];
+}
+
+static void test_macho64_wx_and_apple_silicon_native(void) {
+    static const char k_src[] =
+        "#include \"hef/sdk.h\"\n"
+        "static int64_t fib(int64_t n) {\n"
+        "  if (n <= 1) return n;\n"
+        "  return fib(n - 1) + fib(n - 2);\n"
+        "}\n"
+        "int main(void) {\n"
+        "  hef_mem_store_f32_bits(0, 0x3F800000U);\n"
+        "  hef_mem_store_f32_bits(1, 0x40000000U);\n"
+        "  hef_mem_store_f32_bits(2, 0x40400000U);\n"
+        "  hef_mem_store_f32_bits(3, 0x40800000U);\n"
+        "  hef_vec4_add_mem(1, 0, 0);\n"
+        "  uint32_t d = hef_vec4_dot_mem(1, 0);\n"
+        "  hef_print_i64(fib(16));\n"
+        "  hef_print_u64((uint64_t)d);\n"
+        "  return 0;\n"
+        "}\n";
+
+    hef_compile_opts_t copts;
+    memset(&copts, 0, sizeof(copts));
+    copts.enable_opt = true;
+
+    hef_hla_prog_t prog;
+    hef_fpm_t      fpm;
+    hef_err_t      err;
+    hef_err_clear(&err);
+    HEF_CHECK(hef_compile_c_source(k_src, sizeof(k_src) - 1U, &copts, &prog, NULL, &err) == HEF_OK,
+              "compile Mach-O test C source");
+    HEF_CHECK(hef_fpm_build(&prog, &fpm, &err) == HEF_OK, "build FPM");
+
+    /* Cross-platform structural verification of emitted Apple Silicon ARM64 Mach-O 64-bit */
+    hef_native_artifact_t art;
+    HEF_CHECK(hef_backend_compile_ex(HEF_ISA_AARCH64, HEF_EXE_MACHO64, &prog, &fpm,
+                                     HEF_PROFILE_SIMD, &art, &err) == HEF_OK,
+              "emit ARM64 Mach-O 64-bit");
+    HEF_CHECK(art.exe_format == HEF_EXE_MACHO64, "artifact format is Mach-O64");
+    HEF_CHECK(art.elf_bytes != NULL && art.elf_len >= HEF_MACHO_PAGE_SIZE, "valid Mach-O size");
+
+    /* Mach-O 64-bit header: MH_MAGIC_64, CPU_TYPE_ARM64, MH_EXECUTE, MH_NOUNDEFS|MH_PIE */
+    HEF_CHECK(rd_u32le(art.elf_bytes + 0)  == 0xFEEDFACFU, "MH_MAGIC_64");
+    HEF_CHECK(rd_u32le(art.elf_bytes + 4)  == 0x0100000CU, "CPU_TYPE_ARM64");
+    HEF_CHECK(rd_u32le(art.elf_bytes + 12) == 2U,          "MH_EXECUTE");
+    uint32_t ncmds      = rd_u32le(art.elf_bytes + 16);
+    uint32_t sizeofcmds = rd_u32le(art.elf_bytes + 20);
+    uint32_t mh_flags   = rd_u32le(art.elf_bytes + 24);
+    HEF_CHECK((mh_flags & 0x00200001U) == 0x00200001U, "MH_PIE | MH_NOUNDEFS required");
+    HEF_CHECK(32U + sizeofcmds <= art.elf_len, "load commands fit in Mach-O");
+
+    bool saw_pagezero = false, saw_text = false, saw_data = false, saw_linkedit = false;
+    bool saw_main = false, saw_codesig = false;
+    size_t off = 32U;
+    for (uint32_t i = 0; i < ncmds; ++i) {
+        HEF_CHECK(off + 8U <= 32U + sizeofcmds, "load command header in bounds");
+        uint32_t cmd     = rd_u32le(art.elf_bytes + off);
+        uint32_t cmdsize = rd_u32le(art.elf_bytes + off + 4U);
+        HEF_CHECK(cmdsize >= 8U && off + cmdsize <= 32U + sizeofcmds, "load command size valid");
+        if (cmd == 0x19U /* LC_SEGMENT_64 */) {
+            const char *segname = (const char *)(art.elf_bytes + off + 8U);
+            uint32_t maxprot    = rd_u32le(art.elf_bytes + off + 56U);
+            uint32_t initprot   = rd_u32le(art.elf_bytes + off + 60U);
+            /* Strict W^X: NEVER PROT_WRITE(2) | PROT_EXEC(4) simultaneously */
+            HEF_CHECK((maxprot & 6U) != 6U && (initprot & 6U) != 6U,
+                      "Mach-O W^X violation: segment is both W and X");
+            if (strncmp(segname, "__PAGEZERO", 10) == 0) {
+                saw_pagezero = (maxprot == 0U && initprot == 0U);
+            } else if (strncmp(segname, "__TEXT", 6) == 0) {
+                saw_text = (maxprot == 5U && initprot == 5U);
+            } else if (strncmp(segname, "__DATA", 6) == 0) {
+                saw_data = (maxprot == 3U && initprot == 3U);
+            } else if (strncmp(segname, "__LINKEDIT", 10) == 0) {
+                saw_linkedit = (maxprot == 1U && initprot == 1U);
+            }
+        } else if (cmd == 0x80000028U /* LC_MAIN */) {
+            saw_main = true;
+        } else if (cmd == 0x1DU /* LC_CODE_SIGNATURE */) {
+            uint32_t dataoff  = rd_u32le(art.elf_bytes + off + 8U);
+            uint32_t datasize = rd_u32le(art.elf_bytes + off + 12U);
+            HEF_CHECK((size_t)dataoff + datasize <= art.elf_len && datasize >= 32U,
+                      "LC_CODE_SIGNATURE blob in bounds");
+            /* CSMAGIC_EMBEDDED_SIGNATURE = 0xFADE0CC0 (big-endian) */
+            HEF_CHECK(rd_u32be(art.elf_bytes + dataoff) == 0xFADE0CC0U,
+                      "SuperBlob magic 0xFADE0CC0");
+            uint32_t cd_rel = rd_u32be(art.elf_bytes + dataoff + 16U);
+            HEF_CHECK(cd_rel + 12U <= datasize, "CodeDirectory offset in bounds");
+            HEF_CHECK(rd_u32be(art.elf_bytes + dataoff + cd_rel) == 0xFADE0C02U,
+                      "CodeDirectory magic 0xFADE0C02");
+            HEF_CHECK(rd_u32be(art.elf_bytes + dataoff + cd_rel + 8U) == 0x00020400U,
+                      "CodeDirectory version 0x20400");
+            saw_codesig = true;
+        }
+        off += cmdsize;
+    }
+    HEF_CHECK(saw_pagezero && saw_text && saw_data && saw_linkedit && saw_main && saw_codesig,
+              "Mach-O 64-bit missing required W^X segments, LC_MAIN, or LC_CODE_SIGNATURE");
+    hef_native_artifact_free(&art);
+
+#if defined(__APPLE__) && (defined(__aarch64__) || defined(__arm64__))
+    /* Live native Apple Silicon Mach-O 64-bit execution + VM parity + codesign --verify */
+    char tmpdir[FCI_MAX_PATH];
+    char cachedir[FCI_MAX_PATH];
+    char hef_path[FCI_MAX_PATH];
+    char emitted_macho[FCI_MAX_PATH];
+    make_temp_dir(tmpdir, "macho");
+    (void)fci_path_join(cachedir, sizeof(cachedir), tmpdir, "cache");
+    (void)fci_path_join(hef_path, sizeof(hef_path), tmpdir, "native_mac.hef");
+    (void)fci_path_join(emitted_macho, sizeof(emitted_macho), tmpdir, "native_mac.macho");
+
+    HEF_CHECK(hef_container_write_file(hef_path, &prog, NULL, "sandbox-default", NULL, &err) == HEF_OK,
+              "write native_mac.hef");
+
+    hef_run_opts_t ro_mac;
+    memset(&ro_mac, 0, sizeof(ro_mac));
+    ro_mac.cache_dir        = cachedir;
+    ro_mac.capture_output   = true;
+    ro_mac.emit_native_path = emitted_macho;
+
+    hef_run_result_t r_cold, r_warm, r_vm;
+    HEF_CHECK(hef_runtime_run_file(hef_path, &ro_mac, &r_cold, &err) == HEF_OK,
+              "cold native Mach-O64 execution on Apple Silicon");
+    HEF_CHECK(!r_cold.used_vm && r_cold.exe_format == HEF_EXE_MACHO64 && r_cold.exit_code == 0,
+              "must execute natively as Mach-O64 (not VM)");
+
+    ro_mac.emit_native_path = NULL;
+    HEF_CHECK(hef_runtime_run_file(hef_path, &ro_mac, &r_warm, &err) == HEF_OK,
+              "warm native Mach-O64 cache hit");
+    HEF_CHECK(!r_warm.used_vm && r_warm.cache_hit && r_warm.translated_insts == 0U,
+              "warm Mach-O64 hit must translate 0 instructions");
+
+    ro_mac.force_vm = true;
+    HEF_CHECK(hef_runtime_run_file(hef_path, &ro_mac, &r_vm, &err) == HEF_OK,
+              "VM parity run on Apple Silicon");
+    HEF_CHECK(r_cold.stdout_buf != NULL && r_vm.stdout_buf != NULL &&
+              r_cold.stdout_len == r_vm.stdout_len &&
+              memcmp(r_cold.stdout_buf, r_vm.stdout_buf, r_cold.stdout_len) == 0,
+              "native Mach-O64 stdout must match Canonical HLA VM bit-for-bit");
+
+    /* Verify Apple's native codesign tool accepts our embedded ad-hoc SHA-256 signature */
+    const char *cs_argv[5] = { "/usr/bin/codesign", "--verify", "--strict", emitted_macho, NULL };
+    fci_proc_spec_t ps;
+    memset(&ps, 0, sizeof(ps));
+    ps.argv             = cs_argv;
+    ps.argc             = 4U;
+    ps.timeout_ms       = 10000U;
+    ps.max_output_bytes = 65536U;
+    ps.inherit_stdio    = false;
+    fci_proc_result_t cs_res;
+    memset(&cs_res, 0, sizeof(cs_res));
+    fci_err_t ferr;
+    HEF_CHECK(fci_proc_run(&ps, &cs_res, &ferr) == FCI_OK && cs_res.exit_code == 0,
+              "Apple codesign --verify --strict must accept emitted Mach-O64");
+    fci_proc_result_free(&cs_res);
+
+    hef_run_result_free(&r_cold);
+    hef_run_result_free(&r_warm);
+    hef_run_result_free(&r_vm);
+    (void)fci_remove_tree(tmpdir, NULL);
+#endif
+
+    hef_fpm_free(&fpm);
+    hef_hla_prog_free(&prog);
+}
+
+static uint16_t pe_test_rd16(const uint8_t *p) {
+    return (uint16_t)p[0] | (uint16_t)((uint16_t)p[1] << 8U);
+}
+
+static uint32_t pe_test_rd32(const uint8_t *p) {
+    return (uint32_t)p[0]
+         | ((uint32_t)p[1] << 8U)
+         | ((uint32_t)p[2] << 16U)
+         | ((uint32_t)p[3] << 24U);
+}
+
+/* =========================================================================
+ * TEST 10: Windows x64 Strict W^X PE32+ Emitter & Live Windows Native Run
+ * ========================================================================= */
+static void test_pe64_wx_and_windows_native(void) {
+    static const char k_src[] =
+        "#include \"hef/sdk.h\"\n"
+        "int main(void) {\n"
+        "  int64_t sum = 0;\n"
+        "  for (int64_t i = 1; i <= 20; ++i) {\n"
+        "    sum += i * i;\n"
+        "  }\n"
+        "  hef_print_str(\"PE64:\");\n"
+        "  hef_print_i64(sum);\n"
+        "  return 0;\n"
+        "}\n";
+
+    hef_c_opts_t copts;
+    memset(&copts, 0, sizeof(copts));
+    copts.app_id   = "pe64-test";
+    copts.optimize = true;
+
+    hef_hla_prog_t prog;
+    hef_err_t err;
+    HEF_CHECK(hef_compile_c_source(k_src, sizeof(k_src) - 1U, &copts, &prog, NULL, &err) == HEF_OK,
+              "compile C source for PE32+ test");
+
+    hef_fpm_t fpm;
+    HEF_CHECK(hef_fpm_build(&prog, &fpm, &err) == HEF_OK, "build FPM for PE32+ test");
+
+    /* Emit Windows x64 PE32+ on ALL host platforms and validate strict W^X, ASLR/DEP & IAT */
+    hef_native_artifact_t art;
+    HEF_CHECK(hef_backend_compile_ex(HEF_ISA_X86_64, HEF_EXE_PE64, &prog, &fpm,
+                                     HEF_PROFILE_SIMD, &art, &err) == HEF_OK,
+              "emit Windows x64 PE32+ artifact");
+    HEF_CHECK(art.exe_format == HEF_EXE_PE64, "artifact exe_format is HEF_EXE_PE64");
+    HEF_CHECK(art.elf_bytes != NULL && art.elf_len >= 0x400U, "PE32+ image non-empty");
+    HEF_CHECK((art.elf_len % HEF_PE64_FILE_ALIGN) == 0U, "PE32+ file size aligned to 512B");
+
+    const uint8_t *pe = art.elf_bytes;
+    HEF_CHECK(pe_test_rd16(pe + 0x00U) == 0x5A4DU, "DOS MZ magic");
+    uint32_t e_lfanew = pe_test_rd32(pe + 0x3CU);
+    HEF_CHECK(e_lfanew == 0x40U, "e_lfanew == 0x40");
+    HEF_CHECK(pe_test_rd32(pe + e_lfanew) == 0x00004550U, "PE\\0\\0 signature");
+
+    const uint8_t *coff = pe + e_lfanew + 4U;
+    HEF_CHECK(pe_test_rd16(coff + 0U) == 0x8664U, "COFF Machine == AMD64");
+    HEF_CHECK(pe_test_rd16(coff + 2U) == 3U, "COFF NumberOfSections == 3 (.text, .rdata, .data)");
+    HEF_CHECK(pe_test_rd16(coff + 16U) == 240U, "OptionalHeader size == 240 (PE32+)");
+    HEF_CHECK((pe_test_rd16(coff + 18U) & 0x0001U) == 0U, "RELOCS_STRIPPED must remain clear for ASLR");
+
+    const uint8_t *opt = coff + 20U;
+    HEF_CHECK(pe_test_rd16(opt + 0U) == 0x020BU, "OptionalHeader Magic == PE32+");
+    HEF_CHECK(pe_test_rd16(opt + 68U) == 3U, "Subsystem == WINDOWS_CUI");
+    HEF_CHECK(pe_test_rd16(opt + 70U) == 0x0160U,
+              "DllCharacteristics == HIGH_ENTROPY_VA | DYNAMIC_BASE | NX_COMPAT");
+    HEF_CHECK(pe_test_rd32(opt + 112U + 1U * 8U + 0U) > 0U &&
+              pe_test_rd32(opt + 112U + 1U * 8U + 4U) == 40U,
+              "DataDirectory[1] Import Table present");
+    HEF_CHECK(pe_test_rd32(opt + 112U + 12U * 8U + 0U) > 0U &&
+              pe_test_rd32(opt + 112U + 12U * 8U + 4U) == 48U,
+              "DataDirectory[12] IAT directory covers KERNEL32 slots");
+
+    /* Verify strict W^X across every PE section header */
+    const uint8_t *sh = opt + 240U;
+    bool saw_text = false, saw_rdata = false, saw_data = false;
+    for (uint32_t s = 0U; s < 3U; ++s) {
+        const uint8_t *sec = sh + (size_t)s * 40U;
+        uint32_t chars = pe_test_rd32(sec + 36U);
+        bool r = (chars & 0x40000000U) != 0U;
+        bool w = (chars & 0x80000000U) != 0U;
+        bool x = (chars & 0x20000000U) != 0U;
+        HEF_CHECK(!(w && x), "PE32+ strict W^X: no section may be both writable and executable");
+        if (memcmp(sec, ".text\0\0\0", 8U) == 0)  { saw_text  = (r && x && !w); }
+        if (memcmp(sec, ".rdata\0\0", 8U) == 0)  { saw_rdata = (r && !w && !x); }
+        if (memcmp(sec, ".data\0\0\0", 8U) == 0)  { saw_data  = (r && w && !x); }
+    }
+    HEF_CHECK(saw_text && saw_rdata && saw_data,
+              "PE32+ sections must be .text (R|X), .rdata (R), .data (R|W)");
+
+    /* Determinism check: identical HLA must emit byte-identical PE32+ */
+    hef_native_artifact_t art2;
+    HEF_CHECK(hef_backend_compile_ex(HEF_ISA_X86_64, HEF_EXE_PE64, &prog, &fpm,
+                                     HEF_PROFILE_SIMD, &art2, &err) == HEF_OK,
+              "re-emit PE32+ for determinism");
+    HEF_CHECK(fci_digest_eq(&art.elf_blake3, &art2.elf_blake3),
+              "PE32+ emission must be 100% deterministic");
+    hef_native_artifact_free(&art2);
+    hef_native_artifact_free(&art);
+
+#if defined(_WIN32) && (defined(_M_X64) || defined(__x86_64__))
+    /* Live native execution on Windows x64 + warm CAS hit + VM parity */
+    char tmpdir[FCI_MAX_PATH];
+    make_temp_dir(tmpdir, sizeof(tmpdir), "pe64");
+    char hef_path[FCI_MAX_PATH];
+    char cachedir[FCI_MAX_PATH];
+    (void)fci_path_join(hef_path, sizeof(hef_path), tmpdir, "pe64_app.hef");
+    (void)fci_path_join(cachedir, sizeof(cachedir), tmpdir, "cas");
+    HEF_CHECK(hef_container_write_file(hef_path, &prog, NULL, "sandbox-default", NULL, &err) == HEF_OK,
+              "write pe64_app.hef");
+
+    hef_run_opts_t ropts;
+    memset(&ropts, 0, sizeof(ropts));
+    ropts.cache_dir      = cachedir;
+    ropts.profile        = HEF_PROFILE_SIMD;
+    ropts.capture_output = true;
+    ropts.timeout_ms     = 10000U;
+
+    hef_run_result_t r_cold, r_warm, r_vm;
+    HEF_CHECK(hef_runtime_run_file(hef_path, &ropts, &r_cold, &err) == HEF_OK,
+              "live native PE32+ cold execution on Windows x64");
+    HEF_CHECK(!r_cold.used_vm && r_cold.exe_format == HEF_EXE_PE64 && !r_cold.cache_hit,
+              "cold Windows x64 run must execute natively via PE32+");
+    HEF_CHECK(r_cold.exit_code == 0, "native PE32+ exit_code == 0");
+
+    HEF_CHECK(hef_runtime_run_file(hef_path, &ropts, &r_warm, &err) == HEF_OK,
+              "live native PE32+ warm execution on Windows x64");
+    HEF_CHECK(!r_warm.used_vm && r_warm.exe_format == HEF_EXE_PE64 &&
+              r_warm.cache_hit && r_warm.translated_insts == 0U && r_warm.exit_code == 0,
+              "warm Windows x64 PE32+ run must hit FastCi CAS with 0 translated insts");
+
+    hef_run_opts_t vopts = ropts;
+    vopts.force_vm       = true;
+    vopts.disable_cache  = true;
+    HEF_CHECK(hef_runtime_run_file(hef_path, &vopts, &r_vm, &err) == HEF_OK,
+              "VM parity run on Windows x64");
+
+    static const char k_want[] = "PE64:2870\n";
+    HEF_CHECK(r_cold.stdout_buf != NULL && r_cold.stdout_len == sizeof(k_want) - 1U &&
+              memcmp(r_cold.stdout_buf, k_want, r_cold.stdout_len) == 0,
+              "native PE32+ stdout must equal PE64:2870");
+    HEF_CHECK(r_warm.stdout_buf != NULL && r_warm.stdout_len == r_cold.stdout_len &&
+              memcmp(r_warm.stdout_buf, r_cold.stdout_buf, r_cold.stdout_len) == 0,
+              "warm PE32+ stdout must match cold");
+    HEF_CHECK(r_vm.stdout_buf != NULL && r_vm.stdout_len == r_cold.stdout_len &&
+              memcmp(r_vm.stdout_buf, r_cold.stdout_buf, r_cold.stdout_len) == 0,
+              "native PE32+ and Canonical VM stdout must be byte-identical");
+
+    hef_run_result_free(&r_cold);
+    hef_run_result_free(&r_warm);
+    hef_run_result_free(&r_vm);
+    (void)fci_remove_tree(tmpdir, NULL);
+#endif
+
+    hef_fpm_free(&fpm);
+    hef_hla_prog_free(&prog);
+}
+
 int main(void) {
     (void)printf("HEF Test Suite %s (ISA: %s, Fil-C: %s, SaRCAsm: %s)\n",
                  HEF_VERSION_STRING,
@@ -841,6 +1508,10 @@ int main(void) {
     HEF_RUN_TEST(test_wx_elf64_both_architectures);
     HEF_RUN_TEST(test_runtime_e2e_cache_parity_and_traps);
     HEF_RUN_TEST(test_vm_parity_and_gui_headless);
+    HEF_RUN_TEST(test_crypto_nist_and_rfc8032);
+    HEF_RUN_TEST(test_ed25519_hres_kv_and_c_frontend_v020);
+    HEF_RUN_TEST(test_macho64_wx_and_apple_silicon_native);
+    HEF_RUN_TEST(test_pe64_wx_and_windows_native);
 
     (void)printf("\nSummary: %u tests run, %u failed\n", g_tests_run, g_tests_failed);
     return (g_tests_failed == 0U) ? 0 : 1;

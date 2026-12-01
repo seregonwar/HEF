@@ -15,9 +15,9 @@
 #include <stdio.h>
 
 #define HEF_VERSION_MAJOR      0U
-#define HEF_VERSION_MINOR      1U
+#define HEF_VERSION_MINOR      2U
 #define HEF_VERSION_PATCH      0U
-#define HEF_VERSION_STRING     "0.1.0"
+#define HEF_VERSION_STRING     "0.2.0"
 #define HEF_IS_FILC            FCI_IS_FILC
 
 #define HEF_FORMAT_MAJOR       1U
@@ -26,7 +26,11 @@
 #define HEF_HLA_VERSION_MINOR  0U
 #define HEF_FPM_VERSION        1U
 #define HEF_RUNTIME_ABI_STRING "hef-sdk-abi-v1"
+#if defined(__APPLE__)
+#define HEF_OS_ABI_STRING      "darwin-macho64-v1"
+#else
 #define HEF_OS_ABI_STRING      "linux-elf64-v1"
+#endif
 
 /* Deterministic runtime trap exit code for integer division/modulo by zero */
 #define HEF_TRAP_DIV_ZERO      136
@@ -72,7 +76,8 @@ typedef enum {
     HEF_ERR_CODEGEN      = -11,
     HEF_ERR_RUNTIME      = -12,
     HEF_ERR_OVERFLOW     = -13,
-    HEF_ERR_NOTFOUND     = -14
+    HEF_ERR_NOTFOUND     = -14,
+    HEF_ERR_SIG          = -15
 } hef_status_t;
 
 typedef struct {
@@ -105,6 +110,8 @@ typedef enum {
 #define HEF_CAP_FENCE        (1ULL << 4)
 #define HEF_CAP_HOSTCALL     (1ULL << 5)
 #define HEF_CAP_UI           (1ULL << 6)
+#define HEF_CAP_RESOURCES    (1ULL << 7)
+#define HEF_CAP_KV_STORE     (1ULL << 8)
 
 /* Optional hardware ISA acceleration bits */
 #define HEF_HW_FEAT_NONE     0ULL
@@ -138,6 +145,7 @@ static inline const char *hef_status_str(hef_status_t st) {
         case HEF_ERR_RUNTIME:      return "runtime execution error";
         case HEF_ERR_OVERFLOW:     return "integer overflow";
         case HEF_ERR_NOTFOUND:     return "not found";
+        case HEF_ERR_SIG:          return "signature verification failed";
         default:                   return "unknown error";
     }
 }

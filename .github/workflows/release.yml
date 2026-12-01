@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v0.1.0)"
+        description: "Release tag (e.g. v0.2.0)"
         required: true
-        default: "v0.1.0"
+        default: "v0.2.0"
 
 permissions:
   contents: write
@@ -50,24 +50,32 @@ jobs:
           cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DHEF_ASM=ON -DHEF_TESTS=OFF -DHEF_DESKTOP=OFF
           cmake --build build -j "$(nproc)"
 
-      - name: Compile universal hef-showcase.hef & hef-showcase.self
+      - name: Compile & Ed25519-sign universal hef-showcase.hef & hef-showcase.self
         run: |
           set -euo pipefail
           mkdir -p portable-out
+          ./build/hef keygen -o /tmp/hef-release.key --pub portable-out/hef-showcase.pub
           ./build/hef compile examples/hef_showcase.c \
             -o portable-out/hef-showcase.hef \
-            --app-id io.seregonwar.hef.showcase
+            --app-id io.seregonwar.hef.showcase \
+            --resource meta=assets/showcase_meta.txt \
+            --sign-key /tmp/hef-release.key \
+            --signer "Seregon HEF Release"
+          rm -f /tmp/hef-release.key
           ./build/hef wrap portable-out/hef-showcase.hef \
             -o portable-out/hef-showcase.self \
             --policy desktop-sandbox
-          ./build/hef verify portable-out/hef-showcase.hef
-          ./build/hef verify portable-out/hef-showcase.self
+          ./build/hef verify --require-sig --pubkey portable-out/hef-showcase.pub portable-out/hef-showcase.hef
+          ./build/hef verify --require-sig --pubkey portable-out/hef-showcase.pub portable-out/hef-showcase.self
           ./build/hef inspect portable-out/hef-showcase.hef
           ./build/hef run portable-out/hef-showcase.hef \
+            --require-sig --pubkey portable-out/hef-showcase.pub \
             --headless-frames 5 \
             --report portable-out/showcase_ref.json > portable-out/showcase_bench.out
           grep -q "HEF_SHOWCASE_BENCH" portable-out/showcase_bench.out
           grep -Eq '"ui_used"[[:space:]]*:[[:space:]]*true' portable-out/showcase_ref.json
+          grep -Eq '"signed"[[:space:]]*:[[:space:]]*true' portable-out/showcase_ref.json
+          grep -Eq '"resource_count"[[:space:]]*:[[:space:]]*1' portable-out/showcase_ref.json
 
       - name: Upload universal portable sample
         uses: actions/upload-artifact@v4
@@ -76,6 +84,7 @@ jobs:
           path: |
             portable-out/hef-showcase.hef
             portable-out/hef-showcase.self
+            portable-out/hef-showcase.pub
             portable-out/showcase_bench.out
 
   package-linux:
@@ -123,9 +132,10 @@ jobs:
       - name: Verify showcase & package .deb + universal .sh installers
         run: |
           set -euo pipefail
-          ./build-linux/hef run sample/hef-showcase.hef --headless-frames 5 > linux_bench.out
+          ./build-linux/hef verify --require-sig --pubkey sample/hef-showcase.pub sample/hef-showcase.hef
+          ./build-linux/hef run sample/hef-showcase.hef --require-sig --pubkey sample/hef-showcase.pub --headless-frames 5 > linux_bench.out
           diff -u sample/showcase_bench.out linux_bench.out
-          ./build-linux/hef-launcher --headless-frames 3 sample/hef-showcase.hef
+          ./build-linux/hef-launcher --headless-frames 3 --require-sig --pubkey sample/hef-showcase.pub sample/hef-showcase.hef
           bash installer/linux/build_linux_installers.sh \
             "${{ needs.build-portable-sample.outputs.version }}" \
             "${{ matrix.deb_arch }}" \
@@ -171,9 +181,10 @@ jobs:
       - name: Verify showcase parity & build .pkg + .dmg installers
         run: |
           set -euo pipefail
-          ./build-macos/hef run sample/hef-showcase.hef --headless-frames 5 > macos_bench.out
+          ./build-macos/hef verify --require-sig --pubkey sample/hef-showcase.pub sample/hef-showcase.hef
+          ./build-macos/hef run sample/hef-showcase.hef --require-sig --pubkey sample/hef-showcase.pub --headless-frames 5 > macos_bench.out
           diff -u sample/showcase_bench.out macos_bench.out
-          ./build-macos/hef-launcher --headless-frames 3 sample/hef-showcase.hef
+          ./build-macos/hef-launcher --headless-frames 3 --require-sig --pubkey sample/hef-showcase.pub sample/hef-showcase.hef
           bash installer/macos/build_macos_installer.sh \
             "${{ needs.build-portable-sample.outputs.version }}" \
             arm64 \
@@ -227,7 +238,9 @@ jobs:
         run: |
           $ErrorActionPreference = "Stop"
           $ver = "${{ needs.build-portable-sample.outputs.version }}"
-          .\build-win\Release\hef.exe run sample\hef-showcase.hef --headless-frames 5 | Out-File -Encoding ascii win_bench.out
+          .\build-win\Release\hef.exe verify --require-sig --pubkey sample\hef-showcase.pub sample\hef-showcase.hef
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          .\build-win\Release\hef.exe run sample\hef-showcase.hef --require-sig --pubkey sample\hef-showcase.pub --headless-frames 5 | Out-File -Encoding ascii win_bench.out
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $refTxt = (Get-Content -Raw sample\showcase_bench.out).Replace("`r`n", "`n").Trim()
           $winTxt = (Get-Content -Raw win_bench.out).Replace("`r`n", "`n").Trim()
@@ -235,7 +248,7 @@ jobs:
             Write-Error "Cross-OS benchmark mismatch on Windows!"
             exit 1
           }
-          $p = Start-Process -FilePath ".\build-win\Release\hef-launcher.exe" -ArgumentList @("--headless-frames", "3", "sample\hef-showcase.hef") -Wait -PassThru
+          $p = Start-Process -FilePath ".\build-win\Release\hef-launcher.exe" -ArgumentList @("--headless-frames", "3", "--require-sig", "--pubkey", "sample\hef-showcase.pub", "sample\hef-showcase.hef") -Wait -PassThru
           if ($p.ExitCode -ne 0) { exit $p.ExitCode }
 
           New-Item -ItemType Directory -Force -Path stage-win, dist-win | Out-Null
@@ -292,9 +305,22 @@ jobs:
           cat SHA256SUMS.txt
 
           cat > ../RELEASE_NOTES.md <<EOF
-          # HEF ${TAG} - Cross-Platform Desktop Runtime & Portable GUI Showcase
+          # HEF ${TAG} — Native W^X AOT on Linux, macOS & Windows, Ed25519 Signing, HRES & Sandboxed KV
 
-          One compiled executable (**\`hef-showcase.hef\`**) that runs identically on **Windows**, **macOS**, and **Linux** via double-click — no recompilation, no terminal required.
+          One Ed25519-signed executable (**\`hef-showcase.hef\`**) that runs identically on **Windows**, **macOS**, and **Linux** via double-click — no recompilation, no terminal required.
+
+          ## What's New in ${TAG}
+
+          - **Native W^X AOT Execution on ALL 3 Desktop OSes (ELF64, Mach-O 64-bit & PE32+)**:
+            - **Linux (\`x86_64\` / \`aarch64\`)**: Static W^X ELF64 (\`PT_LOAD R|X\` + NX \`PT_GNU_STACK\`).
+            - **macOS Apple Silicon (\`arm64\`)**: Native W^X \`MH_PIE\` Mach-O 64-bit with embedded SHA-256 ad-hoc \`LC_CODE_SIGNATURE\`.
+            - **Windows (\`x64\`)**: Native W^X position-independent PE32+ (\`.exe\`) with \`HIGH_ENTROPY_VA | DYNAMIC_BASE | NX_COMPAT\` and a minimal 5-function \`KERNEL32.dll\` IAT.
+            - All three cache compiled native executables in **FastCi CAS** (\`translated_insts = 0\` on warm launches) with byte-exact cross-OS output parity.
+          - **Native Ed25519 Container Signing (RFC 8032)**: Pure-C11 SHA-256 / SHA-512 / Ed25519 signing & verification (\`hef keygen\`, \`hef sign\`, \`hef verify --require-sig --pubkey\`, \`hef run --require-sig --pubkey\`) and live trust badges in \`hef-launcher\`.
+          - **Indexed Embedded Resource Bundles (\`HRES\`)**: Bundle named, CRC32C-verified assets directly inside \`.hef\` containers (\`hef compile --resource [NAME=]PATH\`) and read them at runtime via SDK ABI v1.2 (\`hef_res_count\`, \`hef_res_size\`, \`hef_res_read\`).
+          - **Sandboxed Per-App Persistent KV Store**: Portable apps can persist state across launches (\`hef_kv_get\`, \`hef_kv_set\`), strictly isolated per \`app_id\` in atomic sJson files.
+          - **HLA Optimizer & C Frontend Upgrades**: Algebraic identity simplification, constant-branch folding, NOP compaction, plus \`do/while\` and \`switch/case/default\` in the portable C frontend.
+          - **Upgraded 4-Mode Portable GUI Showcase**: Adds **[4] 3D Rotating Wireframe Cube** (with counter-rotating inner octahedron), persistent mode & launch counter, live Ed25519 verification badge, and embedded HRES asset inspection.
 
           ## Quick Start (Double-Click Experience)
 
@@ -303,14 +329,14 @@ jobs:
              - **macOS (Apple Silicon ARM64)**: Open \`HEF-Desktop-${VER}-macos-arm64.pkg\` (or drag \`HEF Runner.app\` from \`HEF-Desktop-${VER}-macos-arm64.dmg\` to Applications). Registers \`.hef\` / \`.self\` Finder icons & LaunchServices double-click launch.
              - **Linux (Ubuntu/Debian)**: \`sudo apt install ./hef-desktop_${VER}_amd64.deb\` (or \`arm64.deb\`).
              - **Linux (Any Distro, Rootless)**: \`bash hef-desktop-${VER}-linux-amd64.sh\` (or \`arm64.sh\`).
-          2. **Double-click \`hef-showcase.hef\`** (same single binary on all three operating systems!) to launch the interactive native GUI window featuring:
-             - 3 real-time interactive visual modes (**Plasma Wave**, **Gravity Orbits**, **Live Julia Fractal**)
-             - Live host telemetry (**OS / ISA**, **CPU cores**, **FastCi CAS warm/cold status**, **BLAKE3 container digest**)
-             - Deterministic **Canonical HLA + 4-wide IEEE-754 SIMD** benchmark proving bit-exact cross-OS parity.
+          2. **Double-click \`hef-showcase.hef\`** (same single signed binary across all three operating systems!) or verify its Ed25519 signature from CLI:
+             \`\`\`bash
+             hef verify --require-sig --pubkey hef-showcase.pub hef-showcase.hef
+             \`\`\`
 
           ## Artifacts & Integrity
 
-          All release binaries and the universal \`hef-showcase.hef\` / \`hef-showcase.self\` containers are verified in \`SHA256SUMS.txt\`.
+          All release binaries, \`hef-showcase.hef\`, \`hef-showcase.self\`, and the Ed25519 release public key \`hef-showcase.pub\` are listed in \`SHA256SUMS.txt\`.
           EOF
 
       - name: Create or update GitHub Release

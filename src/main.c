@@ -1,10 +1,11 @@
 /* HEF - Heterogeneous Executable Format CLI.
- * Commands: version, compile, run, inspect, verify, wrap, unwrap, cache, bench, doctor.
+ * Commands: version, compile, run, inspect, verify, keygen, sign, wrap, unwrap, cache, bench, doctor.
  * Copyright (c) 2026 Seregon. SPDX-License-Identifier: GPL-3.0-only
  */
 #include "hef/asm_kernels.h"
 #include "hef/backend.h"
 #include "hef/compiler.h"
+#include "hef/crypto.h"
 #include "hef/format.h"
 #include "hef/hla.h"
 #include "hef/runtime.h"
@@ -26,13 +27,16 @@ static void print_usage(void) {
         "\n"
         "Usage:\n"
         "  hef version\n"
-        "  hef compile <input.c|input.hla> -o <out.hef> [--app-id ID] [--resources PATH]\n"
-        "              [--policy P] [--no-opt]\n"
+        "  hef compile <input.c|input.hla> -o <out.hef> [--app-id ID]\n"
+        "              [--resource [NAME=]PATH]... [--resources PATH]\n"
+        "              [--sign-key KEY.key] [--signer NAME] [--policy P] [--no-opt]\n"
         "  hef run <file.hef|file.self> [--cache-dir DIR] [--profile simd|scalar] [--vm]\n"
-        "          [--headless-frames N] [--no-cache] [--strict-cache] [--emit-native PATH]\n"
-        "          [--json] [--report PATH]\n"
+        "          [--require-sig] [--pubkey KEY.pub] [--headless-frames N]\n"
+        "          [--no-cache] [--strict-cache] [--emit-native PATH] [--json] [--report PATH]\n"
         "  hef inspect <file.hef|file.self> [--json]\n"
-        "  hef verify <file.hef|file.self>\n"
+        "  hef verify <file.hef|file.self> [--require-sig] [--pubkey KEY.pub]\n"
+        "  hef keygen -o <prefix>\n"
+        "  hef sign <in.hef> -k <secret.key> [-o <out.hef>] [--signer NAME]\n"
         "  hef wrap <in.hef> -o <out.self> [--policy P]\n"
         "  hef unwrap <in.self> -o <out.hef>\n"
         "  hef cache <stats|gc|clear> [--cache-dir DIR] [--max-bytes N]\n"
@@ -52,6 +56,13 @@ static int cmd_version(void) {
     return 0;
 }
 
+static const char *path_basename_local(const char *p) {
+    const char *s1 = strrchr(p, '/');
+    const char *s2 = strrchr(p, '\\');
+    const char *s  = (s1 != NULL && s2 != NULL) ? (s1 > s2 ? s1 : s2) : (s1 != NULL ? s1 : s2);
+    return (s != NULL && s[1] != '\0') ? (s + 1) : p;
+}
+
 static int cmd_compile(int argc, char **argv) {
     if (argc < 1) {
         fprintf(stderr, "hef compile: missing input file (.c or .hla)\n");
@@ -61,6 +72,11 @@ static int cmd_compile(int argc, char **argv) {
     const char *out_path       = NULL;
     const char *resources_path = NULL;
     const char *sec_policy     = NULL;
+    const char *sign_key_path  = NULL;
+    const char *signer_name    = NULL;
+    const char *res_specs[HEF_MAX_RESOURCES];
+    uint32_t    res_spec_count = 0U;
+
     hef_compile_opts_t opts;
     memset(&opts, 0, sizeof(opts));
     opts.enable_opt = true;
@@ -72,6 +88,17 @@ static int cmd_compile(int argc, char **argv) {
             opts.app_id = argv[++i];
         } else if (strcmp(argv[i], "--resources") == 0 && i + 1 < argc) {
             resources_path = argv[++i];
+        } else if (strcmp(argv[i], "--resource") == 0 && i + 1 < argc) {
+            if (res_spec_count >= HEF_MAX_RESOURCES) {
+                fprintf(stderr, "hef compile: too many --resource entries (max %u)\n",
+                        HEF_MAX_RESOURCES);
+                return 2;
+            }
+            res_specs[res_spec_count++] = argv[++i];
+        } else if (strcmp(argv[i], "--sign-key") == 0 && i + 1 < argc) {
+            sign_key_path = argv[++i];
+        } else if (strcmp(argv[i], "--signer") == 0 && i + 1 < argc) {
+            signer_name = argv[++i];
         } else if (strcmp(argv[i], "--policy") == 0 && i + 1 < argc) {
             sec_policy = argv[++i];
         } else if (strcmp(argv[i], "--no-opt") == 0) {
@@ -92,17 +119,129 @@ static int cmd_compile(int argc, char **argv) {
     fci_digest_t dig;
     hef_err_t err;
     memset(&err, 0, sizeof(err));
-    hef_status_t st = hef_compile_file_to_hef(in_path, out_path, &opts,
-                                              resources_path, sec_policy,
-                                              &dig, &err);
+    hef_status_t st = HEF_OK;
+
+    if (res_spec_count > 0U) {
+        /* Compile source to Canonical HLA, pack indexed HRES bundle, write container */
+        uint8_t  *src_buf = NULL;
+        size_t    src_len = 0U;
+        fci_err_t ferr;
+        memset(&ferr, 0, sizeof(ferr));
+        if (fci_read_file(in_path, HEF_MAX_CONTAINER_BYTES, &src_buf, &src_len, &ferr) != FCI_OK) {
+            fprintf(stderr, "hef compile error [io]: failed reading '%s': %s\n", in_path, ferr.msg);
+            return 1;
+        }
+
+        hef_hla_prog_t prog;
+        size_t plen = strlen(in_path);
+        bool is_hla = (plen >= 4U && strcmp(in_path + plen - 4U, ".hla") == 0);
+        if (is_hla) {
+            st = hef_hla_parse_text((const char *)src_buf, src_len, &prog, &err);
+            if (st == HEF_OK) {
+                if (opts.app_id != NULL && opts.app_id[0] != '\0') {
+                    snprintf(prog.app_id, sizeof(prog.app_id), "%s", opts.app_id);
+                }
+                st = hef_hla_lower_to_canonical(&prog, &err);
+                if (st == HEF_OK && opts.enable_opt) {
+                    st = hef_hla_optimize(&prog, NULL, &err);
+                }
+                if (st == HEF_OK) {
+                    st = hef_hla_verify(&prog, true, &err);
+                }
+            }
+        } else {
+            st = hef_compile_c_source((const char *)src_buf, src_len, &opts, &prog, NULL, &err);
+        }
+        free(src_buf);
+        if (st != HEF_OK) {
+            fprintf(stderr, "hef compile error [%s]: %s\n", hef_status_str(st), err.msg);
+            return 1;
+        }
+
+        hef_resource_input_t inputs[HEF_MAX_RESOURCES];
+        uint8_t *loaded_bufs[HEF_MAX_RESOURCES];
+        char     loaded_names[HEF_MAX_RESOURCES][HEF_MAX_RES_NAME];
+        memset(inputs, 0, sizeof(inputs));
+        memset(loaded_bufs, 0, sizeof(loaded_bufs));
+
+        for (uint32_t k = 0U; k < res_spec_count; ++k) {
+            const char *eq = strchr(res_specs[k], '=');
+            const char *rpath = res_specs[k];
+            if (eq != NULL && eq != res_specs[k] && eq[1] != '\0') {
+                size_t nlen = (size_t)(eq - res_specs[k]);
+                if (nlen >= HEF_MAX_RES_NAME) nlen = HEF_MAX_RES_NAME - 1U;
+                memcpy(loaded_names[k], res_specs[k], nlen);
+                loaded_names[k][nlen] = '\0';
+                rpath = eq + 1;
+            } else {
+                snprintf(loaded_names[k], sizeof(loaded_names[k]), "%s", path_basename_local(rpath));
+            }
+            size_t rsz = 0U;
+            if (fci_read_file(rpath, HEF_MAX_CONTAINER_BYTES, &loaded_bufs[k], &rsz, &ferr) != FCI_OK) {
+                fprintf(stderr, "hef compile error [io]: failed reading resource '%s': %s\n",
+                        rpath, ferr.msg);
+                for (uint32_t j = 0U; j < k; ++j) free(loaded_bufs[j]);
+                hef_hla_prog_free(&prog);
+                return 1;
+            }
+            inputs[k].name = loaded_names[k];
+            inputs[k].data = loaded_bufs[k];
+            inputs[k].size = rsz;
+        }
+
+        uint8_t *hres_buf = NULL;
+        size_t   hres_len = 0U;
+        st = hef_res_pack_bundle(inputs, res_spec_count, &hres_buf, &hres_len, &err);
+        for (uint32_t k = 0U; k < res_spec_count; ++k) free(loaded_bufs[k]);
+        if (st == HEF_OK) {
+            st = hef_container_write_file_ex(out_path, &prog, hres_buf, hres_len,
+                                             sec_policy, &dig, &err);
+        }
+        free(hres_buf);
+        hef_hla_prog_free(&prog);
+    } else {
+        st = hef_compile_file_to_hef(in_path, out_path, &opts,
+                                     resources_path, sec_policy,
+                                     &dig, &err);
+    }
+
     if (st != HEF_OK) {
         fprintf(stderr, "hef compile error [%s]: %s\n", hef_status_str(st), err.msg);
         return 1;
     }
 
+    bool signed_ok = false;
+    if (sign_key_path != NULL) {
+        uint8_t sec_key[HEF_ED25519_SEC_BYTES];
+        st = hef_key_load_hex(sign_key_path, sec_key, sizeof(sec_key), &err);
+        if (st != HEF_OK) {
+            fprintf(stderr, "hef compile sign key error [%s]: %s\n", hef_status_str(st), err.msg);
+            return 1;
+        }
+        st = hef_container_sign_file(out_path, out_path, sec_key, signer_name, &err);
+        hef_secure_zero(sec_key, sizeof(sec_key));
+        if (st != HEF_OK) {
+            fprintf(stderr, "hef compile sign error [%s]: %s\n", hef_status_str(st), err.msg);
+            return 1;
+        }
+        /* Recompute final BLAKE3 of the signed container */
+        uint8_t  *fbuf = NULL;
+        size_t    flen = 0U;
+        fci_err_t ferr;
+        memset(&ferr, 0, sizeof(ferr));
+        if (fci_read_file(out_path, HEF_MAX_CONTAINER_BYTES, &fbuf, &flen, &ferr) == FCI_OK) {
+            fci_blake3_hash(fbuf, flen, &dig);
+            free(fbuf);
+        }
+        signed_ok = true;
+    }
+
     char hex[FCI_BLAKE3_HEX_LEN + 1U];
     fci_digest_to_hex(&dig, hex);
-    printf("compiled %s -> %s (blake3=%.16s...)\n", in_path, out_path, hex);
+    printf("compiled %s -> %s (blake3=%.16s...%s%s)\n",
+           in_path, out_path, hex,
+           res_spec_count > 0U ? ", HRES" : "",
+           signed_ok ? ", Ed25519 signed" : "");
     return 0;
 }
 
@@ -133,6 +272,18 @@ static int cmd_run(int argc, char **argv) {
             opts.strict_cache = true;
         } else if (strcmp(argv[i], "--vm") == 0) {
             opts.force_vm = true;
+        } else if (strcmp(argv[i], "--require-sig") == 0) {
+            opts.require_sig = true;
+        } else if (strcmp(argv[i], "--pubkey") == 0 && i + 1 < argc) {
+            hef_err_t kerr;
+            memset(&kerr, 0, sizeof(kerr));
+            if (hef_key_load_hex(argv[++i], opts.expected_pubkey,
+                                 sizeof(opts.expected_pubkey), &kerr) != HEF_OK) {
+                fprintf(stderr, "hef run: failed loading --pubkey: %s\n", kerr.msg);
+                return 2;
+            }
+            opts.has_expected_pubkey = true;
+            opts.require_sig         = true;
         } else if (strcmp(argv[i], "--headless-frames") == 0 && i + 1 < argc) {
             long n = strtol(argv[++i], NULL, 10);
             if (n <= 0 || n > 100000L) {
@@ -264,6 +415,15 @@ static int cmd_inspect(int argc, char **argv) {
         (void)json_obj_setz(root, ja, "total_insts", json_make_int(ja, (int64_t)cont.fpm.total_insts));
         (void)json_obj_setz(root, ja, "rodata_bytes", json_make_int(ja, (int64_t)cont.prog.rodata_len));
         (void)json_obj_setz(root, ja, "resources_bytes", json_make_int(ja, (int64_t)cont.resources_len));
+        (void)json_obj_setz(root, ja, "resource_count", json_make_int(ja, (int64_t)cont.res_count));
+        (void)json_obj_setz(root, ja, "signed", json_make_bool(ja, cont.has_signature && cont.signature_valid));
+        if (cont.has_signature) {
+            char pk_hex[HEF_ED25519_PUB_BYTES * 2U + 1U];
+            hef_hex_encode(cont.sig_pubkey, HEF_ED25519_PUB_BYTES, pk_hex);
+            (void)json_obj_setz(root, ja, "signer", json_make_stringz(ja, cont.sig_signer));
+            (void)json_obj_setz(root, ja, "sig_fingerprint", json_make_stringz(ja, cont.sig_fingerprint));
+            (void)json_obj_setz(root, ja, "sig_pubkey", json_make_stringz(ja, pk_hex));
+        }
         (void)json_obj_setz(root, ja, "mandatory_caps", json_make_int(ja, (int64_t)cont.fpm.mandatory_caps));
         (void)json_obj_setz(root, ja, "optional_hw_caps", json_make_int(ja, (int64_t)cont.fpm.optional_hw_caps));
         (void)json_obj_setz(root, ja, "fpm_checksum", json_make_int(ja, (int64_t)cont.fpm.struct_checksum));
@@ -280,9 +440,21 @@ static int cmd_inspect(int argc, char **argv) {
                (unsigned)cont.format_major, (unsigned)cont.format_minor,
                cont.source_mode == HEF_HLA_MODE_SUPERSET ? "superset" : "classic");
         printf("  BLAKE3-256  : %s\n", hex);
+        if (cont.has_signature && cont.signature_valid) {
+            printf("  Signature   : ED25519 VALID (signer=%s, fp=%s)\n",
+                   cont.sig_signer[0] ? cont.sig_signer : "unnamed", cont.sig_fingerprint);
+        } else {
+            printf("  Signature   : unsigned\n");
+        }
         printf("  Policy/ABI  : %s | %s\n", cont.security_policy, cont.required_abi);
-        printf("  Sections    : %u (rodata=%u B, resources=%zu B)\n",
-               cont.section_count, cont.prog.rodata_len, cont.resources_len);
+        printf("  Sections    : %u (rodata=%u B, resources=%zu B, hres_items=%u)\n",
+               cont.section_count, cont.prog.rodata_len, cont.resources_len, cont.res_count);
+        for (uint32_t ri = 0U; ri < cont.res_count; ++ri) {
+            printf("    res[%u] %-24s size=%llu B crc32c=0x%08x\n",
+                   ri, cont.res_entries[ri].name,
+                   (unsigned long long)cont.res_entries[ri].size,
+                   cont.res_entries[ri].crc32c);
+        }
         printf("  FastPathMap : %u funcs, %u insts, %u BBs, %u call edges, fold32=0x%08x\n",
                cont.fpm.func_count, cont.fpm.total_insts,
                cont.fpm.bb_boundary_count, cont.fpm.call_edge_count,
@@ -303,26 +475,173 @@ static int cmd_inspect(int argc, char **argv) {
 }
 
 static int cmd_verify(int argc, char **argv) {
-    if (argc < 1) {
+    const char *path = NULL;
+    bool require_sig = false;
+    bool has_pub     = false;
+    uint8_t expected_pub[HEF_ED25519_PUB_BYTES];
+    hef_err_t err;
+    memset(&err, 0, sizeof(err));
+
+    for (int i = 0; i < argc; ++i) {
+        if (strcmp(argv[i], "--require-sig") == 0) {
+            require_sig = true;
+        } else if (strcmp(argv[i], "--pubkey") == 0 && i + 1 < argc) {
+            if (hef_key_load_hex(argv[++i], expected_pub, sizeof(expected_pub), &err) != HEF_OK) {
+                fprintf(stderr, "hef verify: failed loading --pubkey: %s\n", err.msg);
+                return 2;
+            }
+            has_pub     = true;
+            require_sig = true;
+        } else if (argv[i][0] != '-' && path == NULL) {
+            path = argv[i];
+        } else {
+            fprintf(stderr, "hef verify: unknown arg '%s'\n", argv[i]);
+            return 2;
+        }
+    }
+    if (path == NULL) {
         fprintf(stderr, "hef verify: missing <file.hef|file.self>\n");
         return 2;
     }
+
     hef_container_t cont;
     fci_digest_t dig;
     bool was_self = false;
-    hef_err_t err;
-    memset(&err, 0, sizeof(err));
-    hef_status_t st = load_any_container(argv[0], &cont, &dig, &was_self, &err);
+    hef_status_t st = load_any_container(path, &cont, &dig, &was_self, &err);
     if (st != HEF_OK) {
         fprintf(stderr, "VERIFY FAILED [%s]: %s\n", hef_status_str(st), err.msg);
         return 1;
     }
+    if (require_sig && !(cont.has_signature && cont.signature_valid)) {
+        fprintf(stderr, "VERIFY FAILED [sig]: container is unsigned (--require-sig active)\n");
+        hef_container_free(&cont);
+        return 1;
+    }
+    if (has_pub && !hef_container_matches_pubkey(&cont, expected_pub)) {
+        fprintf(stderr, "VERIFY FAILED [sig]: signer Ed25519 public key mismatch\n");
+        hef_container_free(&cont);
+        return 1;
+    }
     char hex[FCI_BLAKE3_HEX_LEN + 1U];
     fci_digest_to_hex(&dig, hex);
-    printf("OK %s%s (blake3=%s, funcs=%u, insts=%u)\n",
-           argv[0], was_self ? " [.self]" : "", hex,
-           cont.prog.func_count, cont.fpm.total_insts);
+    if (cont.has_signature && cont.signature_valid) {
+        printf("OK %s%s (blake3=%s, funcs=%u, insts=%u, sig=ed25519:%s:%s)\n",
+               path, was_self ? " [.self]" : "", hex,
+               cont.prog.func_count, cont.fpm.total_insts,
+               cont.sig_signer[0] ? cont.sig_signer : "valid", cont.sig_fingerprint);
+    } else {
+        printf("OK %s%s (blake3=%s, funcs=%u, insts=%u, sig=unsigned)\n",
+               path, was_self ? " [.self]" : "", hex,
+               cont.prog.func_count, cont.fpm.total_insts);
+    }
     hef_container_free(&cont);
+    return 0;
+}
+
+static int cmd_keygen(int argc, char **argv) {
+    const char *prefix = NULL;
+    for (int i = 0; i < argc; ++i) {
+        if (strcmp(argv[i], "-o") == 0 && i + 1 < argc) {
+            prefix = argv[++i];
+        } else if (argv[i][0] != '-' && prefix == NULL) {
+            prefix = argv[i];
+        } else {
+            fprintf(stderr, "hef keygen: unknown arg '%s'\n", argv[i]);
+            return 2;
+        }
+    }
+    if (prefix == NULL || prefix[0] == '\0') {
+        fprintf(stderr, "hef keygen: requires -o <prefix>\n");
+        return 2;
+    }
+
+    uint8_t pub[HEF_ED25519_PUB_BYTES];
+    uint8_t sec[HEF_ED25519_SEC_BYTES];
+    hef_err_t err;
+    memset(&err, 0, sizeof(err));
+    hef_status_t st = hef_ed25519_keygen(pub, sec, &err);
+    if (st != HEF_OK) {
+        fprintf(stderr, "hef keygen error [%s]: %s\n", hef_status_str(st), err.msg);
+        return 1;
+    }
+
+    char sec_path[FCI_MAX_PATH];
+    char pub_path[FCI_MAX_PATH];
+    snprintf(sec_path, sizeof(sec_path), "%s.key", prefix);
+    snprintf(pub_path, sizeof(pub_path), "%s.pub", prefix);
+
+    st = hef_key_save_hex(sec_path, sec, sizeof(sec),
+                          "# HEF Ed25519 Secret Key (keep private)", &err);
+    hef_secure_zero(sec, sizeof(sec));
+    if (st != HEF_OK) {
+        fprintf(stderr, "hef keygen error [%s]: %s\n", hef_status_str(st), err.msg);
+        return 1;
+    }
+    st = hef_key_save_hex(pub_path, pub, sizeof(pub),
+                          "# HEF Ed25519 Public Key", &err);
+    if (st != HEF_OK) {
+        fprintf(stderr, "hef keygen error [%s]: %s\n", hef_status_str(st), err.msg);
+        return 1;
+    }
+
+    uint8_t fp[HEF_SHA256_BYTES];
+    char    fp_hex[17];
+    hef_sha256(pub, sizeof(pub), fp);
+    hef_hex_encode(fp, 8U, fp_hex);
+    printf("generated Ed25519 keypair:\n  secret : %s\n  public : %s\n  fp     : %s\n",
+           sec_path, pub_path, fp_hex);
+    return 0;
+}
+
+static int cmd_sign(int argc, char **argv) {
+    const char *in_path  = NULL;
+    const char *out_path = NULL;
+    const char *key_path = NULL;
+    const char *signer   = NULL;
+
+    for (int i = 0; i < argc; ++i) {
+        if ((strcmp(argv[i], "-k") == 0 || strcmp(argv[i], "--key") == 0) && i + 1 < argc) {
+            key_path = argv[++i];
+        } else if (strcmp(argv[i], "-o") == 0 && i + 1 < argc) {
+            out_path = argv[++i];
+        } else if (strcmp(argv[i], "--signer") == 0 && i + 1 < argc) {
+            signer = argv[++i];
+        } else if (argv[i][0] != '-' && in_path == NULL) {
+            in_path = argv[i];
+        } else {
+            fprintf(stderr, "hef sign: unknown arg '%s'\n", argv[i]);
+            return 2;
+        }
+    }
+    if (in_path == NULL || key_path == NULL) {
+        fprintf(stderr, "hef sign: requires <in.hef> -k <secret.key> [-o <out.hef>] [--signer NAME]\n");
+        return 2;
+    }
+    if (out_path == NULL) out_path = in_path;
+
+    uint8_t sec[HEF_ED25519_SEC_BYTES];
+    hef_err_t err;
+    memset(&err, 0, sizeof(err));
+    hef_status_t st = hef_key_load_hex(key_path, sec, sizeof(sec), &err);
+    if (st != HEF_OK) {
+        fprintf(stderr, "hef sign key error [%s]: %s\n", hef_status_str(st), err.msg);
+        return 1;
+    }
+
+    uint8_t fp[HEF_SHA256_BYTES];
+    char    fp_hex[17];
+    hef_sha256(sec + HEF_ED25519_SEED_BYTES, HEF_ED25519_PUB_BYTES, fp);
+    hef_hex_encode(fp, 8U, fp_hex);
+
+    st = hef_container_sign_file(in_path, out_path, sec, signer, &err);
+    hef_secure_zero(sec, sizeof(sec));
+    if (st != HEF_OK) {
+        fprintf(stderr, "hef sign error [%s]: %s\n", hef_status_str(st), err.msg);
+        return 1;
+    }
+
+    printf("signed %s -> %s (ed25519 fp=%s, signer=%s)\n",
+           in_path, out_path, fp_hex, (signer != NULL && signer[0] != '\0') ? signer : "default");
     return 0;
 }
 
@@ -536,9 +855,12 @@ static int cmd_doctor(int argc, char **argv) {
         (void)json_obj_setz(root, ja, "hef_version", json_make_stringz(ja, HEF_VERSION_STRING));
         (void)json_obj_setz(root, ja, "host", json_make_stringz(ja, fci_os_host_name()));
         (void)json_obj_setz(root, ja, "isa", json_make_stringz(ja, hef_isa_name(isa)));
-        (void)json_obj_setz(root, ja, "backend", json_make_stringz(ja, hef_backend_version_str(isa)));
+        (void)json_obj_setz(root, ja, "backend",
+                            json_make_stringz(ja, hef_backend_version_str_ex(isa, hef_host_exe_format())));
         (void)json_obj_setz(root, ja, "filc_runtime", json_make_bool(ja, HEF_IS_FILC != 0));
         (void)json_obj_setz(root, ja, "sarcasm_kernels", json_make_bool(ja, hef_asm_is_active()));
+        (void)json_obj_setz(root, ja, "ed25519", json_make_bool(ja, true));
+        (void)json_obj_setz(root, ja, "sdk_abi", json_make_stringz(ja, "1.2"));
         (void)json_obj_setz(root, ja, "sse2", json_make_bool(ja, caps->has_sse2));
         (void)json_obj_setz(root, ja, "avx2", json_make_bool(ja, caps->has_avx2));
         (void)json_obj_setz(root, ja, "neon", json_make_bool(ja, caps->has_neon));
@@ -559,7 +881,12 @@ static int cmd_doctor(int argc, char **argv) {
                fci_os_cpu_count(), (unsigned long long)fci_os_total_ram_mb());
         printf("  Runtime     : %s\n", HEF_IS_FILC ? "Fil-C (InvisiCaps + FUGC)" : "Native C11");
         printf("  SaRCAsm     : %s\n", hef_asm_is_active() ? "active (assembly kernels)" : "C11 fallback");
-        printf("  Backend     : %s (strict W^X ELF64)\n", hef_backend_version_str(isa));
+        printf("  Backend     : %s (strict W^X %s)\n",
+               hef_backend_version_str_ex(isa, hef_host_exe_format()),
+               hef_host_exe_format() == HEF_EXE_MACHO64
+                   ? "Mach-O64"
+                   : (hef_host_exe_format() == HEF_EXE_PE64 ? "PE32+" : "ELF64"));
+        printf("  Security    : Ed25519 (RFC 8032) + BLAKE3-256 + CRC32C + SDK ABI v1.2\n");
         printf("  CPU SIMD    : sse2=%d avx2=%d neon=%d\n",
                caps->has_sse2 ? 1 : 0, caps->has_avx2 ? 1 : 0, caps->has_neon ? 1 : 0);
         printf("  Ecosystem   : FastCi CAS + slibz %s + sJson %s\n",
@@ -585,6 +912,8 @@ int main(int argc, char **argv) {
     if (strcmp(cmd, "run") == 0)     return cmd_run(argc - 2, argv + 2);
     if (strcmp(cmd, "inspect") == 0) return cmd_inspect(argc - 2, argv + 2);
     if (strcmp(cmd, "verify") == 0)  return cmd_verify(argc - 2, argv + 2);
+    if (strcmp(cmd, "keygen") == 0)  return cmd_keygen(argc - 2, argv + 2);
+    if (strcmp(cmd, "sign") == 0)    return cmd_sign(argc - 2, argv + 2);
     if (strcmp(cmd, "wrap") == 0)    return cmd_wrap(argc - 2, argv + 2);
     if (strcmp(cmd, "unwrap") == 0)  return cmd_unwrap(argc - 2, argv + 2);
     if (strcmp(cmd, "cache") == 0)   return cmd_cache(argc - 2, argv + 2);

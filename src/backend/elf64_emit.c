@@ -60,12 +60,21 @@ void hef_native_artifact_free(hef_native_artifact_t *art) {
     memset(art, 0, sizeof(*art));
 }
 
-const char *hef_backend_version_str(hef_isa_t isa) {
+const char *hef_backend_version_str_ex(hef_isa_t isa, hef_exe_format_t fmt) {
     switch (isa) {
-        case HEF_ISA_X86_64:  return HEF_BACKEND_X86_64_VERSION;
-        case HEF_ISA_AARCH64: return HEF_BACKEND_AARCH64_VERSION;
-        default:              return "unknown-backend";
+        case HEF_ISA_X86_64:
+            return (fmt == HEF_EXE_PE64) ? HEF_BACKEND_X86_64_PE64_VERSION
+                                         : HEF_BACKEND_X86_64_VERSION;
+        case HEF_ISA_AARCH64:
+            return (fmt == HEF_EXE_MACHO64) ? HEF_BACKEND_AARCH64_MACHO_VERSION
+                                            : HEF_BACKEND_AARCH64_VERSION;
+        default:
+            return "unknown-backend";
     }
+}
+
+const char *hef_backend_version_str(hef_isa_t isa) {
+    return hef_backend_version_str_ex(isa, hef_host_exe_format());
 }
 
 hef_status_t hef_elf64_emit(hef_isa_t isa,
@@ -165,14 +174,15 @@ hef_status_t hef_elf64_emit(hef_isa_t isa,
     return HEF_OK;
 }
 
-hef_status_t hef_backend_compile(hef_isa_t target_isa,
-                                 const hef_hla_prog_t *prog,
-                                 const hef_fpm_t *fpm,
-                                 hef_opt_profile_t profile,
-                                 hef_native_artifact_t *out,
-                                 hef_err_t *err) {
+hef_status_t hef_backend_compile_ex(hef_isa_t target_isa,
+                                    hef_exe_format_t exe_format,
+                                    const hef_hla_prog_t *prog,
+                                    const hef_fpm_t *fpm,
+                                    hef_opt_profile_t profile,
+                                    hef_native_artifact_t *out,
+                                    hef_err_t *err) {
     if (prog == NULL || out == NULL) {
-        return hef_err_set(err, HEF_ERR_INVAL, "NULL argument to hef_backend_compile");
+        return hef_err_set(err, HEF_ERR_INVAL, "NULL argument to hef_backend_compile_ex");
     }
     if (!prog->is_canonical) {
         return hef_err_set(err, HEF_ERR_VERIFY,
@@ -180,10 +190,19 @@ hef_status_t hef_backend_compile(hef_isa_t target_isa,
     }
     switch (target_isa) {
         case HEF_ISA_X86_64:
-            return hef_backend_emit_x86_64(prog, fpm, profile, out, err);
+            return hef_backend_emit_x86_64_ex(prog, fpm, profile, exe_format, out, err);
         case HEF_ISA_AARCH64:
-            return hef_backend_emit_aarch64(prog, fpm, profile, out, err);
+            return hef_backend_emit_aarch64_ex(prog, fpm, profile, exe_format, out, err);
         default:
             return hef_err_set(err, HEF_ERR_UNSUP, "unsupported backend ISA %d", (int)target_isa);
     }
+}
+
+hef_status_t hef_backend_compile(hef_isa_t target_isa,
+                                 const hef_hla_prog_t *prog,
+                                 const hef_fpm_t *fpm,
+                                 hef_opt_profile_t profile,
+                                 hef_native_artifact_t *out,
+                                 hef_err_t *err) {
+    return hef_backend_compile_ex(target_isa, HEF_EXE_ELF64, prog, fpm, profile, out, err);
 }

@@ -1,11 +1,17 @@
 /* HEF Portable Desktop Showcase - Single `.hef` binary for Windows, macOS, and Linux.
  *
- * Compiles with `hef compile examples/hef_showcase.c -o hef-showcase.hef --app-id io.seregonwar.hef.showcase`
+ * Compiles with:
+ *   hef compile examples/hef_showcase.c -o hef-showcase.hef \
+ *       --app-id io.seregonwar.hef.showcase \
+ *       --resource meta=assets/showcase_meta.txt
  * and launches natively via double-click through `hef-launcher` on Windows, macOS, and Linux.
  *
- * Features:
- *  - 3 interactive real-time graphics modes (Plasma Wave, Gravity Orbits, Live Julia Fractal)
- *  - Mouse hover/click interaction + keyboard shortcuts (1/2/3, Space pause, R reset, Esc quit)
+ * Features (HEF v0.2.0 / SDK ABI v1.2):
+ *  - 4 interactive real-time graphics modes:
+ *      [1] Plasma Wave, [2] Gravity Orbits, [3] Live Julia Fractal, [4] 3D Wireframe Cube
+ *  - Mouse hover/click interaction + keyboard shortcuts (1-4, Space pause, R reset, Esc quit)
+ *  - Sandboxed per-app persistent KV state (remembers active mode & launch count)
+ *  - Embedded HRES indexed resource bundle inspection + Ed25519 cryptographic signature badge
  *  - Live host telemetry (OS/ISA, CPU cores, FastCi CAS cache status, container BLAKE3 digest)
  *  - Deterministic Canonical HLA + 4-wide IEEE-754 SIMD benchmark proving bit-exact cross-OS parity
  *
@@ -14,7 +20,7 @@
 #include "hef/sdk.h"
 
 #define WIN_W 960
-#define WIN_H 620
+#define WIN_H 640
 
 /* Style flags (matching include/hef/ui.h) */
 #define STYLE_FLAT      0
@@ -44,7 +50,7 @@
 #define VP_X 20
 #define VP_Y 124
 #define VP_W 596
-#define VP_H 416
+#define VP_H 436
 
 /* Host info query IDs */
 #define HOST_Q_OS       0
@@ -52,12 +58,18 @@
 #define HOST_Q_CACHE    2
 #define HOST_Q_CORES    3
 
-/* Host text field IDs */
-#define HOST_F_OS_ARCH  0
-#define HOST_F_CACHE    1
-#define HOST_F_BLAKE3   2
-#define HOST_F_APP_ID   3
-#define HOST_F_RUNTIME  4
+/* Host text field IDs (SDK ABI v1.2) */
+#define HOST_F_OS_ARCH    0
+#define HOST_F_CACHE      1
+#define HOST_F_BLAKE3     2
+#define HOST_F_APP_ID     3
+#define HOST_F_RUNTIME    4
+#define HOST_F_SIGNATURE  5
+#define HOST_F_RESOURCE0  6
+
+/* Sandboxed KV Store keys */
+#define KV_KEY_MODE       1
+#define KV_KEY_RUNS       2
 
 static int64_t clamp_i64(int64_t v, int64_t lo, int64_t hi) {
     if (v < lo) return lo;
@@ -307,6 +319,118 @@ static void render_mode_julia(int64_t tick, int64_t mx, int64_t my, int64_t m_in
     }
 }
 
+static void project_3d_point(int64_t slot, int64_t vx, int64_t vy, int64_t vz,
+                             int64_t ay, int64_t ax) {
+    int64_t sy = sin_q8(ay);
+    int64_t cy = cos_q8(ay);
+    int64_t sx = sin_q8(ax);
+    int64_t cx = cos_q8(ax);
+
+    /* Rotate around Y axis */
+    int64_t x1 = (vx * cy + vz * sy) / 256;
+    int64_t z1 = (vz * cy - vx * sy) / 256;
+    /* Rotate around X axis */
+    int64_t y2 = (vy * cx - z1 * sx) / 256;
+    int64_t z2 = (vy * sx + z1 * cx) / 256;
+
+    /* Perspective projection into viewport center */
+    int64_t dist = 420 + z2;
+    if (dist < 120) dist = 120;
+    int64_t px = (VP_X + VP_W / 2) + (x1 * 340) / dist;
+    int64_t py = (VP_Y + VP_H / 2 - 6) + (y2 * 340) / dist;
+
+    hef_mem_store64(slot + 0, px);
+    hef_mem_store64(slot + 1, py);
+    hef_mem_store64(slot + 2, z2);
+}
+
+static void draw_projected_edge(int64_t base_slot, int64_t a, int64_t b,
+                                int64_t col_near, int64_t col_far, int64_t thick) {
+    int64_t x0 = hef_mem_load64(base_slot + a * 3 + 0);
+    int64_t y0 = hef_mem_load64(base_slot + a * 3 + 1);
+    int64_t z0 = hef_mem_load64(base_slot + a * 3 + 2);
+    int64_t x1 = hef_mem_load64(base_slot + b * 3 + 0);
+    int64_t y1 = hef_mem_load64(base_slot + b * 3 + 1);
+    int64_t z1 = hef_mem_load64(base_slot + b * 3 + 2);
+    int64_t col = ((z0 + z1) < 0) ? col_near : col_far;
+    hef_ui_line(x0, y0, x1, y1, col, thick);
+}
+
+static void render_mode_cube3d(int64_t tick, int64_t mx, int64_t my, int64_t m_in) {
+    /* Subtle 3D perspective grid horizon */
+    int64_t g = 0;
+    do {
+        int64_t gy = VP_Y + 34 + g * 48;
+        hef_ui_line(VP_X + 16, gy, VP_X + VP_W - 16, gy, 0x111C2F, 1);
+        g++;
+    } while (g < 8);
+
+    int64_t ay = tick * 2;
+    int64_t ax = 24 + (sin_q8(tick) * 28) / 256;
+    if (m_in != 0) {
+        ay = ((mx - (VP_X + VP_W / 2)) * 180) / (VP_W / 2) + tick;
+        ax = ((my - (VP_Y + VP_H / 2)) * 90) / (VP_H / 2);
+    }
+
+    /* Project 8 outer cube vertices into scratchpad slots 300..323 */
+    int64_t s = 115;
+    int64_t vi = 0;
+    for (vi = 0; vi < 8; vi++) {
+        int64_t vx = ((vi & 1) != 0) ? s : -s;
+        int64_t vy = ((vi & 2) != 0) ? s : -s;
+        int64_t vz = ((vi & 4) != 0) ? s : -s;
+        project_3d_point(300 + vi * 3, vx, vy, vz, ay, ax);
+    }
+
+    /* Outer cube 12 edges */
+    draw_projected_edge(300, 0, 1, COL_CYAN, 0x1E3A5F, 3);
+    draw_projected_edge(300, 2, 3, COL_CYAN, 0x1E3A5F, 3);
+    draw_projected_edge(300, 4, 5, COL_CYAN, 0x1E3A5F, 3);
+    draw_projected_edge(300, 6, 7, COL_CYAN, 0x1E3A5F, 3);
+    draw_projected_edge(300, 0, 2, COL_EMERALD, 0x164E63, 3);
+    draw_projected_edge(300, 1, 3, COL_EMERALD, 0x164E63, 3);
+    draw_projected_edge(300, 4, 6, COL_EMERALD, 0x164E63, 3);
+    draw_projected_edge(300, 5, 7, COL_EMERALD, 0x164E63, 3);
+    draw_projected_edge(300, 0, 4, COL_INDIGO, 0x312E81, 3);
+    draw_projected_edge(300, 1, 5, COL_INDIGO, 0x312E81, 3);
+    draw_projected_edge(300, 2, 6, COL_INDIGO, 0x312E81, 3);
+    draw_projected_edge(300, 3, 7, COL_INDIGO, 0x312E81, 3);
+
+    /* Glowing cube vertex joints */
+    for (vi = 0; vi < 8; vi++) {
+        int64_t px = hef_mem_load64(300 + vi * 3 + 0);
+        int64_t py = hef_mem_load64(300 + vi * 3 + 1);
+        int64_t pz = hef_mem_load64(300 + vi * 3 + 2);
+        int64_t rad = (pz < 0) ? 6 : 4;
+        hef_ui_circle(px, py, rad, (pz < 0) ? COL_CYAN : COL_INDIGO, 1);
+        hef_ui_circle(px, py, 2, 0xFFFFFF, 1);
+    }
+
+    /* Counter-rotating inner octahedron (6 vertices in slots 330..347) */
+    int64_t r2  = 78;
+    int64_t ay2 = -ay * 2;
+    int64_t ax2 = -ax;
+    project_3d_point(330 + 0 * 3,  r2,   0,   0, ay2, ax2);
+    project_3d_point(330 + 1 * 3, -r2,   0,   0, ay2, ax2);
+    project_3d_point(330 + 2 * 3,   0,  r2,   0, ay2, ax2);
+    project_3d_point(330 + 3 * 3,   0, -r2,   0, ay2, ax2);
+    project_3d_point(330 + 4 * 3,   0,   0,  r2, ay2, ax2);
+    project_3d_point(330 + 5 * 3,   0,   0, -r2, ay2, ax2);
+
+    draw_projected_edge(330, 0, 2, COL_AMBER, 0x78350F, 2);
+    draw_projected_edge(330, 0, 3, COL_AMBER, 0x78350F, 2);
+    draw_projected_edge(330, 0, 4, COL_ROSE,  0x881337, 2);
+    draw_projected_edge(330, 0, 5, COL_ROSE,  0x881337, 2);
+    draw_projected_edge(330, 1, 2, COL_AMBER, 0x78350F, 2);
+    draw_projected_edge(330, 1, 3, COL_AMBER, 0x78350F, 2);
+    draw_projected_edge(330, 1, 4, COL_ROSE,  0x881337, 2);
+    draw_projected_edge(330, 1, 5, COL_ROSE,  0x881337, 2);
+    draw_projected_edge(330, 2, 4, COL_AMBER, 0x78350F, 2);
+    draw_projected_edge(330, 2, 5, COL_AMBER, 0x78350F, 2);
+    draw_projected_edge(330, 3, 4, COL_ROSE,  0x881337, 2);
+    draw_projected_edge(330, 3, 5, COL_ROSE,  0x881337, 2);
+}
+
 static int64_t in_rect(int64_t x, int64_t y, int64_t rx, int64_t ry, int64_t rw, int64_t rh) {
     if (x >= rx && x < rx + rw && y >= ry && y < ry + rh) return 1;
     return 0;
@@ -338,13 +462,25 @@ int main(void) {
     hef_print_u64((uint64_t)dot0);
     hef_print_u64((uint64_t)hash);
 
-    /* 2. Open portable native GUI window */
-    if (hef_ui_open("HEF Portable Showcase - Single Binary Across Windows / macOS / Linux",
+    /* 2. Query SDK ABI v1.2 features: HRES resources, Ed25519 signature & sandboxed KV store */
+    int64_t res_count  = hef_res_count();
+    int64_t res0_bytes = (res_count > 0) ? hef_res_size(0) : 0;
+    if (res_count > 0 && res0_bytes > 0) {
+        (void)hef_res_read(0, 0, 4096, 64);
+    }
+    int64_t sig_ok     = hef_sig_info(0);
+    int64_t saved_mode = hef_kv_get(KV_KEY_MODE, 0);
+    if (saved_mode < 0 || saved_mode > 3) saved_mode = 0;
+    int64_t run_count  = hef_kv_get(KV_KEY_RUNS, 0) + 1;
+    (void)hef_kv_set(KV_KEY_RUNS, run_count);
+
+    /* 3. Open portable native GUI window */
+    if (hef_ui_open("HEF v0.2.0 Portable Showcase - Single Binary Across Windows / macOS / Linux",
                     WIN_W, WIN_H) == 0) {
         return 0;
     }
 
-    int64_t mode      = 0; /* 0 = Plasma, 1 = Orbits, 2 = Julia */
+    int64_t mode      = saved_mode; /* 0 = Plasma, 1 = Orbits, 2 = Julia, 3 = 3D Cube */
     int64_t paused    = 0;
     int64_t tick      = 0;
     int64_t frame_num = 0;
@@ -365,25 +501,30 @@ int main(void) {
         int64_t my = (int64_t)((mp >> 32) & 0xFFFFULL);
         int64_t m_in_vp = in_rect(mx, my, VP_X, VP_Y, VP_W, VP_H - 28);
 
+        int64_t prev_mode = mode;
+
         /* Keyboard controls */
         if (key == '1') mode = 0;
         else if (key == '2') mode = 1;
         else if (key == '3') mode = 2;
+        else if (key == '4') mode = 3;
         else if (key == ' ') paused = (paused == 0) ? 1 : 0;
         else if (key == 'r' || key == 'R') { tick = 0; paused = 0; }
 
-        /* Tab & action button hitboxes */
-        int64_t h_tab0  = in_rect(mx, my, 20,  76, 152, 34);
-        int64_t h_tab1  = in_rect(mx, my, 180, 76, 162, 34);
-        int64_t h_tab2  = in_rect(mx, my, 350, 76, 156, 34);
-        int64_t h_pause = in_rect(mx, my, 514, 76, 102, 34);
-        int64_t h_bench = in_rect(mx, my, 650, 492, 272, 34);
-        int64_t h_exit  = in_rect(mx, my, 842, 560, 98,  34);
+        /* Tab & action button hitboxes (4 mode tabs + pause across 596px) */
+        int64_t h_tab0  = in_rect(mx, my, 20,  76, 118, 34);
+        int64_t h_tab1  = in_rect(mx, my, 144, 76, 118, 34);
+        int64_t h_tab2  = in_rect(mx, my, 268, 76, 118, 34);
+        int64_t h_tab3  = in_rect(mx, my, 392, 76, 126, 34);
+        int64_t h_pause = in_rect(mx, my, 524, 76, 92,  34);
+        int64_t h_bench = in_rect(mx, my, 650, 514, 272, 34);
+        int64_t h_exit  = in_rect(mx, my, 842, 582, 98,  34);
 
         if (clicked != 0) {
             if (h_tab0 != 0) mode = 0;
             else if (h_tab1 != 0) mode = 1;
             else if (h_tab2 != 0) mode = 2;
+            else if (h_tab3 != 0) mode = 3;
             else if (h_pause != 0) paused = (paused == 0) ? 1 : 0;
             else if (h_bench != 0) {
                 uint64_t bt0 = hef_clock_ns();
@@ -399,6 +540,10 @@ int main(void) {
             }
         }
 
+        if (mode != prev_mode) {
+            (void)hef_kv_set(KV_KEY_MODE, mode);
+        }
+
         /* ---- Frame Rendering ---- */
         hef_ui_clear(COL_BG);
 
@@ -407,7 +552,7 @@ int main(void) {
         hef_ui_line(0, 64, WIN_W, 64, COL_CYAN, 2);
         draw_hex_emblem(40, 32, 18, COL_CYAN);
         hef_ui_text(70, 14, "HEF PORTABLE SHOWCASE", COL_TEXT, 2);
-        hef_ui_text(70, 38, "HETEROGENEOUS EXECUTABLE FORMAT  |  SDK ABI V1.1", COL_MUTED, 1);
+        hef_ui_text(70, 38, "HETEROGENEOUS EXECUTABLE FORMAT  |  SDK ABI V1.2", COL_MUTED, 1);
 
         /* Live OS + CAS status pills on top right */
         hef_ui_rect(560, 14, 210, 36, 0x132038, STYLE_R8);
@@ -420,109 +565,131 @@ int main(void) {
         hef_ui_text_host(792, 26, HOST_F_CACHE, cas_col, 1);
 
         /* Mode Tabs */
-        draw_tab_button(20,  76, 152, mode == 0 ? 1 : 0, h_tab0,  COL_CYAN);
-        hef_ui_text(34, 88, "[1] PLASMA WAVE", mode == 0 ? COL_CYAN : COL_TEXT, 1);
+        draw_tab_button(20,  76, 118, mode == 0 ? 1 : 0, h_tab0,  COL_CYAN);
+        hef_ui_text(30, 88, "[1] PLASMA", mode == 0 ? COL_CYAN : COL_TEXT, 1);
 
-        draw_tab_button(180, 76, 162, mode == 1 ? 1 : 0, h_tab1,  COL_EMERALD);
-        hef_ui_text(194, 88, "[2] GRAVITY ORBITS", mode == 1 ? COL_EMERALD : COL_TEXT, 1);
+        draw_tab_button(144, 76, 118, mode == 1 ? 1 : 0, h_tab1,  COL_EMERALD);
+        hef_ui_text(154, 88, "[2] ORBITS", mode == 1 ? COL_EMERALD : COL_TEXT, 1);
 
-        draw_tab_button(350, 76, 156, mode == 2 ? 1 : 0, h_tab2,  COL_INDIGO);
-        hef_ui_text(364, 88, "[3] JULIA FRACTAL", mode == 2 ? COL_INDIGO : COL_TEXT, 1);
+        draw_tab_button(268, 76, 118, mode == 2 ? 1 : 0, h_tab2,  COL_INDIGO);
+        hef_ui_text(282, 88, "[3] JULIA", mode == 2 ? COL_INDIGO : COL_TEXT, 1);
 
-        draw_tab_button(514, 76, 102, paused != 0 ? 1 : 0, h_pause, COL_AMBER);
+        draw_tab_button(392, 76, 126, mode == 3 ? 1 : 0, h_tab3,  COL_ROSE);
+        hef_ui_text(402, 88, "[4] 3D CUBE", mode == 3 ? COL_ROSE : COL_TEXT, 1);
+
+        draw_tab_button(524, 76, 92, paused != 0 ? 1 : 0, h_pause, COL_AMBER);
         if (paused != 0) {
-            hef_ui_text(534, 88, "RESUME", COL_AMBER, 1);
+            hef_ui_text(538, 88, "RESUME", COL_AMBER, 1);
         } else {
-            hef_ui_text(538, 88, "PAUSE", COL_TEXT, 1);
+            hef_ui_text(544, 88, "PAUSE", COL_TEXT, 1);
         }
 
         /* Mode status header above right panel */
         hef_ui_rect(632, 76, 308, 34, COL_CARD, STYLE_R8);
         hef_ui_rect(632, 76, 308, 34, COL_BORDER, STYLE_OUTLINE8);
-        hef_ui_text(646, 88, "LIVE TELEMETRY & PORTABILITY", COL_EMERALD, 1);
+        hef_ui_text(646, 88, "LIVE TELEMETRY & TRUST", COL_EMERALD, 1);
 
         /* Left Main Viewport Frame */
         hef_ui_rect(VP_X, VP_Y, VP_W, VP_H, 0x070B14, STYLE_R10);
-        if (mode == 0) {
+        switch (mode) {
+        case 0:
             render_mode_plasma(tick, mx, my, m_in_vp);
-        } else if (mode == 1) {
+            break;
+        case 1:
             render_mode_orbits(tick, mx, my, m_in_vp);
-        } else {
+            break;
+        case 2:
             render_mode_julia(tick, mx, my, m_in_vp);
+            break;
+        default:
+            render_mode_cube3d(tick, mx, my, m_in_vp);
+            break;
         }
         hef_ui_rect(VP_X, VP_Y, VP_W, VP_H, COL_BORDER, STYLE_OUTLINE10);
         hef_ui_rect(VP_X + 2, VP_Y + VP_H - 26, VP_W - 4, 24, 0x0C1322, STYLE_FLAT);
         hef_ui_text(VP_X + 12, VP_Y + VP_H - 18,
-                    "MOVE MOUSE IN CANVAS TO INTERACT  |  KEYS 1-3 MODE  |  SPACE PAUSE  |  ESC QUIT",
+                    "MOVE MOUSE TO INTERACT  |  KEYS 1-4 MODE  |  SPACE PAUSE  |  ESC QUIT",
                     COL_MUTED, 1);
 
         /* Right Panel - Card 1: Host Runtime */
-        hef_ui_rect(632, 124, 308, 126, COL_CARD, STYLE_GRAD10);
-        hef_ui_rect(632, 124, 308, 126, COL_BORDER, STYLE_OUTLINE10);
-        hef_ui_text(648, 138, "HOST ENVIRONMENT", COL_CYAN, 1);
-        hef_ui_line(648, 152, 924, 152, COL_BORDER, 1);
+        hef_ui_rect(632, 124, 308, 122, COL_CARD, STYLE_GRAD10);
+        hef_ui_rect(632, 124, 308, 122, COL_BORDER, STYLE_OUTLINE10);
+        hef_ui_text(648, 136, "HOST ENVIRONMENT", COL_CYAN, 1);
+        hef_ui_line(648, 150, 924, 150, COL_BORDER, 1);
 
-        hef_ui_text(648, 162, "PLATFORM:", COL_MUTED, 1);
-        hef_ui_text_host(724, 162, HOST_F_OS_ARCH, COL_TEXT, 1);
+        hef_ui_text(648, 160, "PLATFORM:", COL_MUTED, 1);
+        hef_ui_text_host(724, 160, HOST_F_OS_ARCH, COL_TEXT, 1);
 
-        hef_ui_text(648, 182, "ENGINE:", COL_MUTED, 1);
-        hef_ui_text_host(724, 182, HOST_F_RUNTIME, COL_TEXT, 1);
+        hef_ui_text(648, 180, "ENGINE:", COL_MUTED, 1);
+        hef_ui_text_host(724, 180, HOST_F_RUNTIME, COL_TEXT, 1);
 
-        hef_ui_text(648, 202, "FASTCI:", COL_MUTED, 1);
-        hef_ui_text_host(724, 202, HOST_F_CACHE, cas_col, 1);
+        hef_ui_text(648, 200, "FASTCI:", COL_MUTED, 1);
+        hef_ui_text_host(724, 200, HOST_F_CACHE, cas_col, 1);
 
-        hef_ui_text(648, 222, "CORES:", COL_MUTED, 1);
-        hef_ui_text_i64(724, 222, cpu_cores, COL_TEXT, 1, 10);
-        hef_ui_text(780, 222, "FPS:", COL_MUTED, 1);
-        hef_ui_text_i64(820, 222, fps_est, COL_EMERALD, 1, 10);
+        hef_ui_text(648, 220, "CORES:", COL_MUTED, 1);
+        hef_ui_text_i64(702, 220, cpu_cores, COL_TEXT, 1, 10);
+        hef_ui_text(742, 220, "FPS:", COL_MUTED, 1);
+        hef_ui_text_i64(778, 220, fps_est, COL_EMERALD, 1, 10);
+        hef_ui_text(824, 220, "RUNS:", COL_MUTED, 1);
+        hef_ui_text_i64(868, 220, run_count, COL_AMBER, 1, 10);
 
-        /* Right Panel - Card 2: Container Integrity */
-        hef_ui_rect(632, 262, 308, 92, COL_CARD, STYLE_GRAD10);
-        hef_ui_rect(632, 262, 308, 92, COL_BORDER, STYLE_OUTLINE10);
-        hef_ui_text(648, 276, "VERIFIED .HEF CONTAINER", COL_EMERALD, 1);
-        hef_ui_line(648, 290, 924, 290, COL_BORDER, 1);
+        /* Right Panel - Card 2: Container Integrity, Ed25519 Signature & Embedded HRES */
+        hef_ui_rect(632, 256, 308, 126, COL_CARD, STYLE_GRAD10);
+        hef_ui_rect(632, 256, 308, 126, sig_ok != 0 ? COL_EMERALD : COL_BORDER, STYLE_OUTLINE10);
+        hef_ui_text(648, 268, "CONTAINER TRUST & HRES", sig_ok != 0 ? COL_EMERALD : COL_AMBER, 1);
+        hef_ui_line(648, 282, 924, 282, COL_BORDER, 1);
 
-        hef_ui_text(648, 300, "APP ID:", COL_MUTED, 1);
-        hef_ui_text_host(710, 300, HOST_F_APP_ID, COL_TEXT, 1);
+        hef_ui_text(648, 292, "APP ID:", COL_MUTED, 1);
+        hef_ui_text_host(710, 292, HOST_F_APP_ID, COL_TEXT, 1);
 
-        hef_ui_text(648, 322, "BLAKE3:", COL_MUTED, 1);
-        hef_ui_text_host(710, 322, HOST_F_BLAKE3, COL_CYAN, 1);
+        hef_ui_text(648, 312, "BLAKE3:", COL_MUTED, 1);
+        hef_ui_text_host(710, 312, HOST_F_BLAKE3, COL_CYAN, 1);
+
+        hef_ui_text(648, 332, "SIGN:", COL_MUTED, 1);
+        hef_ui_text_host(710, 332, HOST_F_SIGNATURE, sig_ok != 0 ? COL_EMERALD : COL_AMBER, 1);
+
+        hef_ui_text(648, 352, "HRES:", COL_MUTED, 1);
+        if (res_count > 0) {
+            hef_ui_text_host(710, 352, HOST_F_RESOURCE0, COL_TEXT, 1);
+        } else {
+            hef_ui_text(710, 352, "0 EMBEDDED ASSETS", COL_DIM, 1);
+        }
 
         /* Right Panel - Card 3: Deterministic HLA + SIMD Benchmark */
-        hef_ui_rect(632, 366, 308, 174, COL_CARD, STYLE_GRAD10);
-        hef_ui_rect(632, 366, 308, 174, COL_BORDER, STYLE_OUTLINE10);
-        hef_ui_text(648, 380, "BIT-EXACT HLA + SIMD PROOF", COL_AMBER, 1);
-        hef_ui_line(648, 394, 924, 394, COL_BORDER, 1);
+        hef_ui_rect(632, 392, 308, 168, COL_CARD, STYLE_GRAD10);
+        hef_ui_rect(632, 392, 308, 168, COL_BORDER, STYLE_OUTLINE10);
+        hef_ui_text(648, 404, "BIT-EXACT HLA + SIMD PROOF", COL_AMBER, 1);
+        hef_ui_line(648, 418, 924, 418, COL_BORDER, 1);
 
-        hef_ui_text(648, 404, "FIB(42):", COL_MUTED, 1);
-        hef_ui_text_i64(724, 404, fib42, COL_TEXT, 1, 10);
+        hef_ui_text(648, 428, "FIB(42):", COL_MUTED, 1);
+        hef_ui_text_i64(724, 428, fib42, COL_TEXT, 1, 10);
 
-        hef_ui_text(648, 424, "SIMD DOT:", COL_MUTED, 1);
-        hef_ui_text_i64(724, 424, dot0, COL_CYAN, 1, 16);
+        hef_ui_text(648, 448, "SIMD DOT:", COL_MUTED, 1);
+        hef_ui_text_i64(724, 448, dot0, COL_CYAN, 1, 16);
 
-        hef_ui_text(648, 444, "CHECKSUM:", COL_MUTED, 1);
-        hef_ui_text_i64(724, 444, hash, COL_EMERALD, 1, 16);
+        hef_ui_text(648, 468, "CHECKSUM:", COL_MUTED, 1);
+        hef_ui_text_i64(724, 468, hash, COL_EMERALD, 1, 16);
 
-        hef_ui_text(648, 464, "BENCH US:", COL_MUTED, 1);
-        hef_ui_text_i64(724, 464, bench_us, COL_AMBER, 1, 10);
-        hef_ui_text(792, 464, "FRAME:", COL_MUTED, 1);
-        hef_ui_text_i64(844, 464, frame_num, COL_TEXT, 1, 10);
+        hef_ui_text(648, 488, "BENCH US:", COL_MUTED, 1);
+        hef_ui_text_i64(724, 488, bench_us, COL_AMBER, 1, 10);
+        hef_ui_text(792, 488, "FRAME:", COL_MUTED, 1);
+        hef_ui_text_i64(844, 488, frame_num, COL_TEXT, 1, 10);
 
         /* Re-run Benchmark Button */
-        hef_ui_rect(650, 492, 272, 34, h_bench != 0 ? 0x0EA5E9 : 0x0369A1, STYLE_GRAD8);
-        hef_ui_rect(650, 492, 272, 34, COL_CYAN, STYLE_OUTLINE8);
-        hef_ui_text(702, 504, "RE-RUN SIMD BENCHMARK", 0xFFFFFF, 1);
+        hef_ui_rect(650, 514, 272, 34, h_bench != 0 ? 0x0EA5E9 : 0x0369A1, STYLE_GRAD8);
+        hef_ui_rect(650, 514, 272, 34, COL_CYAN, STYLE_OUTLINE8);
+        hef_ui_text(702, 526, "RE-RUN SIMD BENCHMARK", 0xFFFFFF, 1);
 
         /* Footer */
-        hef_ui_rect(20, 556, 810, 42, COL_SURFACE, STYLE_R8);
-        hef_ui_rect(20, 556, 810, 42, COL_BORDER, STYLE_OUTLINE8);
-        hef_ui_text(36, 572,
-                    "ONE PORTABLE .HEF FILE  ->  ZERO RECOMPILE ON WINDOWS, MACOS & LINUX",
+        hef_ui_rect(20, 578, 810, 42, COL_SURFACE, STYLE_R8);
+        hef_ui_rect(20, 578, 810, 42, COL_BORDER, STYLE_OUTLINE8);
+        hef_ui_text(36, 594,
+                    "ONE SIGNED .HEF BINARY  ->  ZERO RECOMPILE ON WINDOWS, MACOS & LINUX",
                     COL_TEXT, 1);
 
-        hef_ui_rect(842, 560, 98, 34, h_exit != 0 ? 0xDC2626 : 0x991B1B, STYLE_R8);
-        hef_ui_rect(842, 560, 98, 34, COL_ROSE, STYLE_OUTLINE8);
-        hef_ui_text(874, 572, "EXIT", 0xFFFFFF, 1);
+        hef_ui_rect(842, 582, 98, 34, h_exit != 0 ? 0xDC2626 : 0x991B1B, STYLE_R8);
+        hef_ui_rect(842, 582, 98, 34, COL_ROSE, STYLE_OUTLINE8);
+        hef_ui_text(874, 594, "EXIT", 0xFFFFFF, 1);
 
         int64_t dt_us = hef_ui_present(60);
         if (dt_us > 1000) {

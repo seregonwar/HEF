@@ -108,16 +108,30 @@ typedef enum {
     HEF_SDK_UI_TEXT_I64  = 25, /* r0..r5 = x, y, val, rgb, scale, base (10|16) */
     HEF_SDK_UI_TEXT_HOST = 26, /* r0..r4 = x, y, field_id, rgb, scale */
     HEF_SDK_UI_PRESENT   = 27, /* r0 = target_fps -> r0 = dt_us */
-    HEF_SDK_UI_CLOSE     = 28  /* close active window */
+    HEF_SDK_UI_CLOSE     = 28, /* close active window */
+
+    /* HEF SDK ABI v1.2: Wall Time, Embedded Resources, Sandboxed KV, Signature Info (32..38) */
+    HEF_SDK_TIME_MS      = 32, /* -> r0 = Unix epoch wall-clock milliseconds */
+    HEF_SDK_RES_COUNT    = 33, /* -> r0 = number of indexed HRES embedded resources */
+    HEF_SDK_RES_SIZE     = 34, /* r0 = res_idx -> r0 = byte size (or -1) */
+    HEF_SDK_RES_READ     = 35, /* r0=idx, r1=res_off, r2=scratch_dst, r3=len -> bytes copied */
+    HEF_SDK_KV_GET       = 36, /* r0=key_id, r1=default_val -> r0 = persisted int64 */
+    HEF_SDK_KV_SET       = 37, /* r0=key_id, r1=val -> r0 = 0 on ok, -1 on error */
+    HEF_SDK_SIG_INFO     = 38  /* r0=query (0=valid_sig 0/1, 1=fingerprint_u64) -> r0 */
 } hef_sdk_call_t;
 
 static inline bool hef_sdk_call_is_valid(int64_t id) {
     return (id >= (int64_t)HEF_SDK_WRITE && id <= (int64_t)HEF_SDK_MEM_SIZE) ||
-           (id >= (int64_t)HEF_SDK_HOST_INFO && id <= (int64_t)HEF_SDK_UI_CLOSE);
+           (id >= (int64_t)HEF_SDK_HOST_INFO && id <= (int64_t)HEF_SDK_UI_CLOSE) ||
+           (id >= (int64_t)HEF_SDK_TIME_MS && id <= (int64_t)HEF_SDK_SIG_INFO);
 }
 
 static inline bool hef_sdk_call_is_ui(int64_t id) {
     return id >= (int64_t)HEF_SDK_UI_OPEN && id <= (int64_t)HEF_SDK_UI_CLOSE;
+}
+
+static inline bool hef_sdk_call_needs_vm(int64_t id) {
+    return id >= (int64_t)HEF_SDK_HOST_INFO;
 }
 
 /* Instruction flags */

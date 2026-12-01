@@ -4,13 +4,20 @@
 #ifndef HEF_FORMAT_H
 #define HEF_FORMAT_H
 
+#include "hef/crypto.h"
 #include "hef/hla.h"
 #include "hef/types.h"
 
 #define HEF_CONTAINER_MAGIC     0x00464548U /* "HEF\0" little-endian */
 #define HEF_FPM_MAGIC           0x314D5046U /* "FPM1" little-endian */
+#define HEF_SIG_MAGIC           0x31474953U /* "SIG1" little-endian */
+#define HEF_RES_MAGIC           0x53455248U /* "HRES" little-endian */
 #define HEF_HEADER_SIZE         64U
 #define HEF_SECTION_DESC_SIZE   64U
+#define HEF_SIG_ALG_ED25519     1U
+#define HEF_SIG_SECTION_BYTES   172U
+#define HEF_MAX_RESOURCES       64U
+#define HEF_MAX_RES_NAME        64U
 
 typedef enum {
     HEF_SEC_MANIFEST      = 1, /* UTF-8 sJson manifest */
@@ -18,8 +25,22 @@ typedef enum {
     HEF_SEC_HLA_CODE      = 3, /* Canonical HLA function table & 16-byte instructions */
     HEF_SEC_RODATA        = 4, /* Read-only data & string literals */
     HEF_SEC_IMPORTS       = 5, /* Declared HEF SDK ABI v1 imports */
-    HEF_SEC_RESOURCES     = 6  /* Optional slibz (.slz) compressed resource bundle */
+    HEF_SEC_RESOURCES     = 6, /* Optional slibz (.slz) or HRES indexed resource bundle */
+    HEF_SEC_SIGNATURE     = 7  /* Optional Ed25519 (RFC 8032) cryptographic code signature */
 } hef_section_type_t;
+
+typedef struct {
+    char     name[HEF_MAX_RES_NAME];
+    uint64_t offset;
+    uint64_t size;
+    uint32_t crc32c;
+} hef_resource_entry_t;
+
+typedef struct {
+    const char    *name;
+    const uint8_t *data;
+    size_t         size;
+} hef_resource_input_t;
 
 /* Fast Path Map per-function metadata entry */
 typedef struct {
@@ -82,8 +103,16 @@ typedef struct {
     uint32_t            section_count;
     hef_fpm_t           fpm;
     hef_hla_prog_t      prog;
-    uint8_t            *resources_slz;    /* Optional embedded .slz blob */
+    uint8_t            *resources_slz;    /* Optional embedded .slz or HRES blob */
     size_t              resources_len;
+    hef_resource_entry_t *res_entries;    /* Parsed HRES entries (if HRES bundle) */
+    uint32_t            res_count;
+    bool                has_signature;
+    bool                signature_valid;
+    uint8_t             sig_pubkey[HEF_ED25519_PUB_BYTES];
+    uint8_t             sig_bytes[HEF_ED25519_SIG_BYTES];
+    char                sig_signer[64];
+    char                sig_fingerprint[17]; /* First 16 hex chars of SHA-256(pubkey) */
 } hef_container_t;
 
 /* Fast Path Map build, serialize, deserialize & verify */
@@ -109,10 +138,41 @@ hef_status_t hef_container_write_file(const char *path,
                                       const char *security_policy,
                                       fci_digest_t *out_digest,
                                       hef_err_t *err);
+hef_status_t hef_container_write_file_ex(const char *path,
+                                         const hef_hla_prog_t *prog,
+                                         const uint8_t *resources_blob, size_t resources_len,
+                                         const char *security_policy,
+                                         fci_digest_t *out_digest,
+                                         hef_err_t *err);
 hef_status_t hef_container_read_file(const char *path,
                                      hef_container_t *out,
                                      fci_digest_t *out_digest,
                                      hef_err_t *err);
+
+/* Indexed HRES embedded resource bundles */
+hef_status_t hef_res_pack_bundle(const hef_resource_input_t *items, uint32_t count,
+                                 uint8_t **out_buf, size_t *out_len,
+                                 hef_err_t *err);
+bool         hef_res_get_entry(const hef_container_t *c, uint32_t index,
+                               const uint8_t **out_data, size_t *out_size,
+                               const char **out_name);
+
+/* Ed25519 container code signing & key file I/O */
+hef_status_t hef_container_sign_bytes(const uint8_t *in_hef, size_t in_len,
+                                      const uint8_t sec_key[HEF_ED25519_SEC_BYTES],
+                                      const char *signer,
+                                      uint8_t **out_hef, size_t *out_len,
+                                      hef_err_t *err);
+hef_status_t hef_container_sign_file(const char *in_path, const char *out_path,
+                                     const uint8_t sec_key[HEF_ED25519_SEC_BYTES],
+                                     const char *signer,
+                                     hef_err_t *err);
+bool         hef_container_matches_pubkey(const hef_container_t *c,
+                                          const uint8_t expected_pub[HEF_ED25519_PUB_BYTES]);
+hef_status_t hef_key_save_hex(const char *path, const uint8_t *key, size_t key_len,
+                              const char *header_comment, hef_err_t *err);
+hef_status_t hef_key_load_hex(const char *path, uint8_t *out_key, size_t key_len,
+                              hef_err_t *err);
 
 /* Outer .self distribution wrapper backed by slibz (.slz) + sJson launch policy */
 hef_status_t hef_self_wrap(const char *in_hef_path,

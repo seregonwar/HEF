@@ -4,6 +4,7 @@
 #ifndef HEF_VM_H
 #define HEF_VM_H
 
+#include "hef/format.h"
 #include "hef/hla.h"
 #include "hef/types.h"
 #include "hef/ui.h"
@@ -13,11 +14,13 @@
 #include <stdint.h>
 
 typedef struct {
-    bool               capture_output;
-    uint64_t           timeout_ms;        /* 0 = unlimited for interactive UI, 30000 for CLI */
-    uint32_t           headless_frames;   /* >0 forces headless UI backend for N frames */
-    hef_ui_backend_t  *ui_backend;        /* Optional caller-supplied UI backend */
-    hef_ui_host_meta_t host_meta;
+    bool                   capture_output;
+    uint64_t               timeout_ms;        /* 0 = unlimited for interactive UI, 30000 for CLI */
+    uint32_t               headless_frames;   /* >0 forces headless UI backend for N frames */
+    hef_ui_backend_t      *ui_backend;        /* Optional caller-supplied UI backend */
+    hef_ui_host_meta_t     host_meta;
+    const hef_container_t *container;         /* Optional container for HRES resources & Ed25519 info */
+    const char            *state_dir;         /* Optional sandboxed KV directory (<cache_dir>/state) */
 } hef_vm_opts_t;
 
 typedef struct {

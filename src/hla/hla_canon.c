@@ -438,7 +438,126 @@ hef_status_t hef_hla_optimize(hef_hla_prog_t *prog, uint32_t *folded_ops_out, he
                     s_val[in->dst]   = (int64_t)res;
                     folded++;
                 } else {
-                    s_known[in->dst] = false;
+                    /* Single-operand algebraic identities & immediate lowering */
+                    bool simplified = false;
+                    if (in->opcode == HLA_OP_SUB && in->src1 == in->src2) {
+                        in->opcode       = HLA_OP_MOVI;
+                        in->src1         = 0U;
+                        in->src2         = 0U;
+                        in->imm          = 0;
+                        s_known[in->dst] = true;
+                        s_val[in->dst]   = 0;
+                        folded++;
+                        simplified = true;
+                    } else if (in->opcode == HLA_OP_XOR && in->src1 == in->src2) {
+                        in->opcode       = HLA_OP_MOVI;
+                        in->src1         = 0U;
+                        in->src2         = 0U;
+                        in->imm          = 0;
+                        s_known[in->dst] = true;
+                        s_val[in->dst]   = 0;
+                        folded++;
+                        simplified = true;
+                    } else if (in->opcode == HLA_OP_ADD && (s_known[in->src1] || s_known[in->src2])) {
+                        uint8_t var_r = s_known[in->src2] ? in->src1 : in->src2;
+                        int64_t cval  = s_known[in->src2] ? s_val[in->src2] : s_val[in->src1];
+                        if (cval == 0) {
+                            if (in->dst == var_r) {
+                                in->opcode = HLA_OP_NOP;
+                            } else {
+                                in->opcode = HLA_OP_MOV;
+                                in->src1   = var_r;
+                                in->src2   = 0U;
+                            }
+                        } else {
+                            in->opcode = HLA_OP_ADDI;
+                            in->src1   = var_r;
+                            in->src2   = 0U;
+                            in->imm    = cval;
+                        }
+                        s_known[in->dst] = false;
+                        folded++;
+                        simplified = true;
+                    } else if (in->opcode == HLA_OP_SUB && s_known[in->src2] && s_val[in->src2] == 0) {
+                        if (in->dst == in->src1) {
+                            in->opcode = HLA_OP_NOP;
+                        } else {
+                            in->opcode = HLA_OP_MOV;
+                            in->src2   = 0U;
+                        }
+                        s_known[in->dst] = false;
+                        folded++;
+                        simplified = true;
+                    } else if (in->opcode == HLA_OP_MUL && (s_known[in->src1] || s_known[in->src2])) {
+                        uint8_t var_r = s_known[in->src2] ? in->src1 : in->src2;
+                        int64_t cval  = s_known[in->src2] ? s_val[in->src2] : s_val[in->src1];
+                        if (cval == 0) {
+                            in->opcode       = HLA_OP_MOVI;
+                            in->src1         = 0U;
+                            in->src2         = 0U;
+                            in->imm          = 0;
+                            s_known[in->dst] = true;
+                            s_val[in->dst]   = 0;
+                        } else if (cval == 1) {
+                            if (in->dst == var_r) {
+                                in->opcode = HLA_OP_NOP;
+                            } else {
+                                in->opcode = HLA_OP_MOV;
+                                in->src1   = var_r;
+                                in->src2   = 0U;
+                            }
+                            s_known[in->dst] = false;
+                        } else {
+                            in->opcode       = HLA_OP_MULI;
+                            in->src1         = var_r;
+                            in->src2         = 0U;
+                            in->imm          = cval;
+                            s_known[in->dst] = false;
+                        }
+                        folded++;
+                        simplified = true;
+                    } else if (in->opcode == HLA_OP_AND &&
+                               ((s_known[in->src1] && s_val[in->src1] == 0) ||
+                                (s_known[in->src2] && s_val[in->src2] == 0))) {
+                        in->opcode       = HLA_OP_MOVI;
+                        in->src1         = 0U;
+                        in->src2         = 0U;
+                        in->imm          = 0;
+                        s_known[in->dst] = true;
+                        s_val[in->dst]   = 0;
+                        folded++;
+                        simplified = true;
+                    } else if ((in->opcode == HLA_OP_OR || in->opcode == HLA_OP_XOR) &&
+                               ((s_known[in->src1] && s_val[in->src1] == 0) ||
+                                (s_known[in->src2] && s_val[in->src2] == 0))) {
+                        uint8_t var_r = (s_known[in->src2] && s_val[in->src2] == 0)
+                                            ? in->src1 : in->src2;
+                        if (in->dst == var_r) {
+                            in->opcode = HLA_OP_NOP;
+                        } else {
+                            in->opcode = HLA_OP_MOV;
+                            in->src1   = var_r;
+                            in->src2   = 0U;
+                        }
+                        s_known[in->dst] = false;
+                        folded++;
+                        simplified = true;
+                    } else if ((in->opcode == HLA_OP_SHL || in->opcode == HLA_OP_SHR ||
+                                in->opcode == HLA_OP_SAR) &&
+                               s_known[in->src2] && ((uint64_t)s_val[in->src2] & 63ULL) == 0ULL) {
+                        if (in->dst == in->src1) {
+                            in->opcode = HLA_OP_NOP;
+                        } else {
+                            in->opcode = HLA_OP_MOV;
+                            in->src2   = 0U;
+                        }
+                        s_known[in->dst] = false;
+                        folded++;
+                        simplified = true;
+                    }
+                    if (!simplified) {
+                        s_known[in->dst] = false;
+                    }
                 }
                 break;
 
@@ -514,11 +633,31 @@ hef_status_t hef_hla_optimize(hef_hla_prog_t *prog, uint32_t *folded_ops_out, he
                 }
                 break;
 
+            case HLA_OP_JZ:
+            case HLA_OP_JNZ:
+                if (s_known[in->src1]) {
+                    bool take = (in->opcode == HLA_OP_JZ) ? (s_val[in->src1] == 0)
+                                                          : (s_val[in->src1] != 0);
+                    if (take) {
+                        in->opcode = HLA_OP_JMP;
+                        in->src1   = 0U;
+                        memset(s_known, 0, sizeof(s_known));
+                        memset(v_known, 0, sizeof(v_known));
+                    } else {
+                        in->opcode = HLA_OP_NOP;
+                        in->src1   = 0U;
+                        in->imm    = 0;
+                    }
+                    folded++;
+                } else {
+                    memset(s_known, 0, sizeof(s_known));
+                    memset(v_known, 0, sizeof(v_known));
+                }
+                break;
+
             case HLA_OP_CALL:
             case HLA_OP_HOSTCALL:
             case HLA_OP_JMP:
-            case HLA_OP_JZ:
-            case HLA_OP_JNZ:
             case HLA_OP_RET:
                 memset(s_known, 0, sizeof(s_known));
                 memset(v_known, 0, sizeof(v_known));
@@ -530,6 +669,58 @@ hef_status_t hef_hla_optimize(hef_hla_prog_t *prog, uint32_t *folded_ops_out, he
         }
 
         free(is_target);
+
+        /* Compact away redundant NOP instructions and remap all branch targets */
+        uint32_t nop_count = 0U;
+        for (uint32_t i = 0U; i < fn->inst_count; ++i) {
+            if (fn->insts[i].opcode == HLA_OP_NOP) {
+                nop_count++;
+            }
+        }
+        if (nop_count > 0U && fn->inst_count > 1U) {
+            uint32_t *pc_map = (uint32_t *)malloc(((size_t)fn->inst_count + 1U) * sizeof(uint32_t));
+            hef_hla_inst_t *comp = (hef_hla_inst_t *)malloc(fn->inst_count * sizeof(hef_hla_inst_t));
+            if (pc_map == NULL || comp == NULL) {
+                free(pc_map);
+                free(comp);
+                hef_err_set(err, HEF_ERR_NOMEM, "out of memory compacting HLA NOPs");
+                return HEF_ERR_NOMEM;
+            }
+            uint32_t out_n = 0U;
+            for (uint32_t i = 0U; i < fn->inst_count; ++i) {
+                pc_map[i] = out_n;
+                if (fn->insts[i].opcode != HLA_OP_NOP) {
+                    comp[out_n++] = fn->insts[i];
+                }
+            }
+            pc_map[fn->inst_count] = out_n;
+
+            bool need_tail_nop = (out_n == 0U);
+            for (uint32_t i = 0U; i < out_n; ++i) {
+                uint8_t op = comp[i].opcode;
+                if (op == HLA_OP_JMP || op == HLA_OP_JZ || op == HLA_OP_JNZ) {
+                    uint32_t old_t = (uint32_t)comp[i].imm;
+                    uint32_t new_t = (old_t < fn->inst_count) ? pc_map[old_t] : out_n;
+                    if (new_t == out_n) {
+                        need_tail_nop = true;
+                    }
+                    comp[i].imm = (int64_t)new_t;
+                }
+            }
+            if (need_tail_nop) {
+                hef_hla_inst_t tail_nop;
+                memset(&tail_nop, 0, sizeof(tail_nop));
+                tail_nop.opcode = HLA_OP_NOP;
+                comp[out_n++] = tail_nop;
+            }
+            if (out_n < fn->inst_count) {
+                folded += (fn->inst_count - out_n);
+                memcpy(fn->insts, comp, (size_t)out_n * sizeof(hef_hla_inst_t));
+                fn->inst_count = out_n;
+            }
+            free(pc_map);
+            free(comp);
+        }
     }
 
     if (folded_ops_out != NULL) {

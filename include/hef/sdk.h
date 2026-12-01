@@ -191,5 +191,29 @@ static inline int64_t hef_ui_present(int64_t target_fps) {
 }
 static inline void    hef_ui_close(void) {}
 
+/* HEF SDK ABI v1.2: Wall Time, Embedded Resources, Sandboxed KV Store & Signature Query */
+static inline int64_t hef_time_ms(void) {
+    return (int64_t)time(NULL) * 1000LL;
+}
+static inline int64_t hef_res_count(void) { return 0; }
+static inline int64_t hef_res_size(int64_t idx) { (void)idx; return -1; }
+static inline int64_t hef_res_read(int64_t idx, int64_t res_off,
+                                   int64_t scratch_dst, int64_t len) {
+    (void)idx; (void)res_off; (void)scratch_dst; (void)len;
+    return -1;
+}
+static inline int64_t hef_kv_get(int64_t key_id, int64_t default_val) {
+    (void)key_id;
+    return default_val;
+}
+static inline int64_t hef_kv_set(int64_t key_id, int64_t val) {
+    (void)key_id; (void)val;
+    return 0;
+}
+static inline int64_t hef_sig_info(int64_t query) {
+    (void)query;
+    return 0;
+}
+
 #endif /* !__HEF_COMPILER__ */
 #endif /* HEF_SDK_H */

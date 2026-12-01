@@ -24,10 +24,11 @@
 
 ---
 
-HEF (*Heterogeneous Executable Format*) is a standalone portable executable format, compiler toolchain, AOT ELF64 runtime, and native desktop launcher written in strict **C11 + Assembly (SaRCAsm)** and compiled with **Fil-C** (`InvisiCaps + FUGC`). A single `.hef` (or `.self`) artifact can be distributed once and launched seamlessly across operating systems and CPU architectures:
+HEF (*Heterogeneous Executable Format*) is a standalone portable executable format, compiler toolchain, AOT native runtime (Linux ELF64, macOS Mach-O 64-bit, and Windows PE32+), and native desktop launcher written in strict **C11 + Assembly (SaRCAsm)** and compiled with **Fil-C** (`InvisiCaps + FUGC`). A single Ed25519-signed `.hef` (or `.self`) artifact can be distributed once and launched seamlessly across operating systems and CPU architectures:
 
 - **Desktop Double-Click Experience (`hef-launcher`)**: Native OS installers register `.hef` and `.self` icons, MIME/UTI associations, and right-click container inspection on **Windows**, **macOS**, and **Linux** — double-clicking `hef-showcase.hef` opens its native GUI window directly (Win32 / Cocoa / X11) with zero terminal flash.
-- **Native AOT W^X ELF64 (Linux CLI)**: Linux CLI `.hef` containers AOT-translate via their **Fast Path Map** into immutable standalone W^X ELF64 binaries (`PT_LOAD R|X`, `PT_LOAD R`, non-executable `PT_GNU_STACK`) cached in **FastCi CAS** (`translated_insts = 0`, `translate_ns = 0` on warm launches).
+- **Native AOT W^X Execution Across All 3 Desktop OSes (ELF64, Mach-O 64-bit & PE32+)**: CLI `.hef` containers AOT-translate via their **Fast Path Map** into immutable standalone W^X native executables — static `PT_LOAD R|X` + NX `PT_GNU_STACK` **ELF64** on Linux (`x86_64`/`aarch64`), `MH_PIE` ARM64 **Mach-O 64-bit** with embedded SHA-256 ad-hoc `LC_CODE_SIGNATURE` on Apple Silicon macOS, and RIP-relative `HIGH_ENTROPY_VA | DYNAMIC_BASE | NX_COMPAT` **PE32+ (`.exe`)** with minimal `KERNEL32.dll` IAT on Windows x64 — cached in **FastCi CAS** (`translated_insts = 0`, `translate_ns = 0` on warm launches).
+- **Zero-Dependency Security & Portability (v0.2.0 / SDK ABI v1.2)**: Pure-C11 **RFC 8032 Ed25519** code signing & verification (`--require-sig`, `--pubkey`), CRC32C-verified indexed **`HRES`** embedded resource bundles (`--resource`), and a sandboxed per-`app_id` persistent **sJson KV store**.
 
 ---
 
@@ -37,22 +38,29 @@ Download the latest release from [GitHub Releases](https://github.com/seregonwar
 
 | Operating System | Installer Package | What Gets Registered |
 | --- | --- | --- |
-| **Windows 10/11 (x64)** | `HEF-Desktop-0.1.0-windows-x64-setup.exe` | Per-user install (`%LOCALAPPDATA%\HEF`, no admin required), Explorer `.hef`/`.self` icons, double-click native launch, right-click *Inspect HEF Container*, Start Menu & Desktop `hef-showcase.hef` |
-| **macOS (Apple Silicon)** | `HEF-Desktop-0.1.0-macos-arm64.pkg` or `.dmg` | Installs `HEF Runner.app` into `/Applications`, registers `io.seregonwar.hef` UTI with LaunchServices, links `/usr/local/bin/hef`, includes `hef-showcase.hef` |
-| **Linux (Ubuntu / Debian)** | `hef-desktop_0.1.0_amd64.deb` / `arm64.deb` | Installs `hef-launcher` & `hef`, XDG MIME magic (`HEF\0`), `hicolor` icons, `.desktop` handler & right-click *Inspect HEF Container* |
-| **Linux (Any Distro, Rootless)** | `hef-desktop-0.1.0-linux-amd64.sh` / `arm64.sh` | User-local install into `~/.local/bin` and `~/.local/share` with full XDG MIME + icon registration (`--uninstall` supported) |
+| **Windows 10/11 (x64)** | `HEF-Desktop-0.2.0-windows-x64-setup.exe` | Per-user install (`%LOCALAPPDATA%\HEF`, no admin required), Explorer `.hef`/`.self` icons, double-click native launch, right-click *Inspect HEF Container*, Start Menu & Desktop `hef-showcase.hef` |
+| **macOS (Apple Silicon)** | `HEF-Desktop-0.2.0-macos-arm64.pkg` or `.dmg` | Installs `HEF Runner.app` into `/Applications`, registers `io.seregonwar.hef` UTI with LaunchServices, links `/usr/local/bin/hef`, includes `hef-showcase.hef` & native Mach-O 64-bit AOT runtime |
+| **Linux (Ubuntu / Debian)** | `hef-desktop_0.2.0_amd64.deb` / `arm64.deb` | Installs `hef-launcher` & `hef`, XDG MIME magic (`HEF\0`), `hicolor` icons, `.desktop` handler & right-click *Inspect HEF Container* |
+| **Linux (Any Distro, Rootless)** | `hef-desktop-0.2.0-linux-amd64.sh` / `arm64.sh` | User-local install into `~/.local/bin` and `~/.local/share` with full XDG MIME + icon registration (`--uninstall` supported) |
 
-Once installed, **double-click `hef-showcase.hef`** (the exact same single binary across Windows, macOS, and Linux) to launch the interactive portable GUI showcase featuring real-time Plasma Wave, Gravity Orbits, Live Julia Fractal, live host OS/ISA/CAS telemetry, and a bit-exact Canonical HLA + 4-wide IEEE-754 SIMD benchmark.
+Once installed, **double-click `hef-showcase.hef`** (the exact same single Ed25519-signed binary across Windows, macOS, and Linux) to launch the interactive portable GUI showcase featuring 4 real-time interactive visual modes (**Plasma Wave**, **Gravity Orbits**, **Live Julia Fractal**, and **3D Wireframe Cube**), sandboxed persistent KV state (remembers active mode & launch count), embedded HRES resource inspection, Ed25519 trust verification badge, live host OS/ISA/CAS telemetry, and a bit-exact Canonical HLA + 4-wide IEEE-754 SIMD benchmark.
 
 ---
 
 ## CLI Quick Start
 
-### 1. Compile Portable C or HLA Once (e.g. on `x86_64`)
+### 1. Generate an Ed25519 Keypair, Compile & Sign Portable C or HLA Once (e.g. on `x86_64`)
 
 ```bash
-# Compile portable C against the dual-compilable HEF SDK -> single .hef artifact
-./build-filc/hef compile examples/hef_showcase.c -o hef-showcase.hef --app-id io.seregonwar.hef.showcase
+# Generate an Ed25519 signing keypair (pure-C11 RFC 8032)
+./build-filc/hef keygen -o release.key --pub release.pub
+
+# Compile portable C with embedded HRES asset + Ed25519 signature -> single .hef artifact
+./build-filc/hef compile examples/hef_showcase.c -o hef-showcase.hef \
+  --app-id io.seregonwar.hef.showcase \
+  --resource meta=assets/showcase_meta.txt \
+  --sign-key release.key --signer "Seregon HEF Release"
+
 ./build-filc/hef compile examples/fib_checksum.c -o fib_checksum.hef
 ./build-filc/hef compile examples/simd_dot.c -o simd_dot.hef
 ./build-filc/hef compile examples/classic_superset.hla -o classic_superset.hef
@@ -60,9 +68,9 @@ Once installed, **double-click `hef-showcase.hef`** (the exact same single binar
 # Optional: wrap in a tamper-evident .self envelope
 ./build-filc/hef wrap hef-showcase.hef -o hef-showcase.self
 
-# Inspect sections, Fast Path Map & BLAKE3-256 digest
+# Inspect sections, Fast Path Map, Ed25519 fingerprint, HRES assets & BLAKE3-256 digest
 ./build-filc/hef inspect hef-showcase.hef
-./build-filc/hef verify  hef-showcase.self
+./build-filc/hef verify --require-sig --pubkey release.pub hef-showcase.self
 ```
 
 ### 2. Execute Natively on `x86_64` or Copy the Exact `.hef` to `aarch64`
@@ -113,8 +121,8 @@ Built under `-Wall -Wextra -Werror -Wpedantic -Wshadow -Wconversion -Wsign-conve
 | **Linux `x86_64` (Fil-C)** | **Fil-C v0.687** (`InvisiCaps + FUGC`, `FUGC_VERIFY=1`) | SaRCAsm ELF x86_64 (`src/asm/x86_64.s`) | Native x86-64 W^X ELF64 (SSE2 + Scalar) & Canonical HLA VM |
 | **Linux `aarch64` (Fil-C)** | **Fil-C v0.687** (`InvisiCaps + FUGC`, `FUGC_VERIFY=1`) | SaRCAsm ELF ARM64 (`src/asm/aarch64.s`) | Native ARM64 W^X ELF64 (NEON + Scalar) & Canonical HLA VM |
 | **Linux `x86_64` / `aarch64`** | GCC / Clang (`-O3`, ASan/UBSan + libFuzzer in CI) | Native ELF x86_64 & ARM64 | Native W^X ELF64 + Native **X11** Desktop Window (`hef-launcher`) |
-| **macOS `arm64`** | Apple Clang (`-Wall -Wextra -Werror`, ARC ObjC) | Portable C11 + FastCi Darwin ARM64 | Canonical HLA VM + Native **Cocoa / CoreGraphics** Window (`HEF Runner.app`) |
-| **Windows `x86_64`** | MSVC (`/W4 /WX`, Win32 GUI Subsystem) | Portable C11 + FastCi MASM64 | Canonical HLA VM + Native **Win32** Window (`hef-launcher.exe`, zero JIT W^X alerts) |
+| **macOS `arm64`** | Apple Clang (`-Wall -Wextra -Werror`, ARC ObjC) | Portable C11 + FastCi Darwin ARM64 | Native **W^X `MH_PIE` Mach-O 64-bit** (`LC_CODE_SIGNATURE`) + Canonical HLA VM + Native **Cocoa / CoreGraphics** Window (`HEF Runner.app`) |
+| **Windows `x86_64`** | MSVC (`/W4 /WX`, Win32 GUI Subsystem) | Portable C11 + FastCi MASM64 | Native **W^X PE32+ (`.exe`)** (`DYNAMIC_BASE \| HIGH_ENTROPY_VA \| NX_COMPAT`) + Canonical HLA VM + Native **Win32** Window (`hef-launcher.exe`) |
 
 **SaRCAsm hardware kernels** (differentially verified against pure C11 references in `src/core/asm_ref.c`):
 - `hef_asm_fpm_fold32` — structural Fast Path Map rolling fold checksum;
@@ -149,16 +157,18 @@ See [`docs/hla-spec.md`](docs/hla-spec.md) for the complete opcode and SDK refer
 
 | Command | Purpose |
 | --- | --- |
-| `hef compile <in.c\|in.hla> -o <out.hef>` | Compile portable C or HLA (Classic/Superset) into a verified `.hef` container |
-| `hef run <file.hef\|file.self> [opts]` | Translate (cold) or reuse FastCi CAS (warm) and execute (`--profile simd\|scalar`, `--vm`, `--headless-frames N`, `--cache-dir`, `--strict-cache`, `--emit-native`, `--report`, `--json`) |
-| `hef-launcher [--inspect] <file.hef\|file.self>` | Native desktop double-click launcher (Win32 / Cocoa / X11) with built-in Container Inspector, CLI Output Viewer, and persistent FastCi CAS cache |
-| `hef inspect <file.hef\|file.self> [--json]` | Inspect manifest, BLAKE3-256 digest, sections, capabilities, and Fast Path Map |
-| `hef verify <file.hef\|file.self>` | Cryptographically verify CRC32C, BLAKE3-256, Fast Path Map, and HLA verifier invariants |
+| `hef compile <in.c\|in.hla> -o <out.hef>` | Compile portable C or HLA (Classic/Superset) into a verified `.hef` container (`--app-id`, `--resource [NAME=]PATH`, `--sign-key`, `--signer`) |
+| `hef keygen -o <secret.key> [--pub <key.pub>]` | Generate a pure-C11 RFC 8032 Ed25519 keypair via OS CSPRNG |
+| `hef sign <in.hef> -k <secret.key> [-o <out.hef>] [--signer NAME]` | Sign a `.hef` container with Ed25519 (`HEF_SEC_SIGNATURE`) |
+| `hef run <file.hef\|file.self> [opts]` | Translate (cold) or reuse FastCi CAS (warm) and execute (`--profile simd\|scalar`, `--vm`, `--require-sig`, `--pubkey`, `--headless-frames N`, `--cache-dir`, `--strict-cache`, `--emit-native`, `--report`, `--json`) |
+| `hef-launcher [--inspect] [--require-sig] [--pubkey KEY] <file.hef\|file.self>` | Native desktop double-click launcher (Win32 / Cocoa / X11) with built-in Container Inspector, Ed25519 badge, HRES listing, CLI Output Viewer, and persistent FastCi CAS cache |
+| `hef inspect <file.hef\|file.self> [--json]` | Inspect manifest, BLAKE3-256 digest, sections, Ed25519 signature, embedded HRES assets, capabilities, and Fast Path Map |
+| `hef verify <file.hef\|file.self> [--require-sig] [--pubkey KEY]` | Cryptographically verify CRC32C, BLAKE3-256, optional/mandatory Ed25519 signature, Fast Path Map, and HLA verifier invariants |
 | `hef wrap <in.hef> -o <out.self>` | Wrap a `.hef` container in a tamper-evident `.self` envelope |
 | `hef unwrap <in.self> -o <out.hef>` | Verify and extract the inner `.hef` container from a `.self` file |
 | `hef cache <stats\|gc\|clear>` | Inspect FastCi CAS cache metrics, enforce `--max-bytes`, or purge cached native binaries |
 | `hef bench <file.hef> [--iters N] [--json]` | Benchmark cold AOT translation vs warm zero-translation native execution |
-| `hef doctor [--json]` | Report host ISA, CPU SIMD capabilities, Fil-C runtime status, and SaRCAsm status |
+| `hef doctor [--json]` | Report host ISA, CPU SIMD capabilities, ELF64/Mach-O64/PE32+ native backend, Ed25519, Fil-C runtime, and SaRCAsm status |
 | `hef version` | Print HEF version, ISA, Fil-C/native build mode, SaRCAsm, `slibz`, and `sJson` versions |
 
 <details>
