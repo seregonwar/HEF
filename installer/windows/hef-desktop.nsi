@@ -31,9 +31,13 @@ SetCompressor /SOLID lzma
 !define MUI_UNICON "${HEF_STAGE_DIR}\hef.ico"
 !define MUI_WELCOMEPAGE_TITLE "HEF Desktop Runtime ${HEF_VERSION}"
 !define MUI_WELCOMEPAGE_TEXT "This installs the HEF Desktop Runtime (hef-launcher), CLI toolchain (hef), and native Windows Explorer associations so you can double-click .hef and .self executables directly like any native .exe.$\r$\n$\r$\nAlso includes the portable GUI sample (hef-showcase.hef)."
-!define MUI_FINISHPAGE_RUN "$INSTDIR\hef-launcher.exe"
-!define MUI_FINISHPAGE_RUN_PARAMETERS '"$INSTDIR\samples\hef-showcase.hef"'
+!define MUI_FINISHPAGE_RUN
+!define MUI_FINISHPAGE_RUN_FUNCTION LaunchShowcase
 !define MUI_FINISHPAGE_RUN_TEXT "Launch HEF Portable Showcase (hef-showcase.hef) now"
+
+Function LaunchShowcase
+  Exec '"$INSTDIR\hef-launcher.exe" "$INSTDIR\samples\hef-showcase.hef"'
+FunctionEnd
 
 !insertmacro MUI_PAGE_WELCOME
 !insertmacro MUI_PAGE_COMPONENTS
