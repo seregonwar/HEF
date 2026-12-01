@@ -200,8 +200,11 @@ hef_status_t hef_cache_lookup(const hef_cache_t *cache,
         json_arena_destroy(ja);
         return hef_err_set(err, HEF_ERR_CACHE_TAMPER, "cache metadata missing native_blake3");
     }
+    char hex_buf[FCI_BLAKE3_HEX_LEN + 1U];
+    memcpy(hex_buf, exp_hex, FCI_BLAKE3_HEX_LEN);
+    hex_buf[FCI_BLAKE3_HEX_LEN] = '\0';
     fci_digest_t expected_dig;
-    if (!fci_digest_from_hex(exp_hex, &expected_dig)) {
+    if (!fci_digest_from_hex(hex_buf, &expected_dig)) {
         json_arena_destroy(ja);
         return hef_err_set(err, HEF_ERR_CACHE_TAMPER, "cache metadata invalid native_blake3");
     }
