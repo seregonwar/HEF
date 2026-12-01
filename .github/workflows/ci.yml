@@ -12,10 +12,11 @@ permissions:
 
 env:
   FILC_VERSION: "0.687"
+  FASTCI_VERSION: "v0.1.1"
 
 jobs:
   filc-linux:
-    name: Fil-C v0.687 (${{ matrix.arch }})
+    name: Fil-C v0.687 + FastCi (${{ matrix.arch }})
     runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
@@ -37,6 +38,16 @@ jobs:
           git checkout --detach FETCH_HEAD
           git remote set-url origin "https://github.com/${{ github.repository }}.git"
 
+      - name: Setup FastCi (Fil-C bundle + CMake compiler cache + CAS)
+        uses: seregonwar/FastCi@v0.1.1
+        with:
+          version: ${{ env.FASTCI_VERSION }}
+          variant: filc
+          enable-cmake-launcher: 'true'
+          verify-inputs: sample
+          cache-key-prefix: fastci-filc-${{ matrix.arch }}
+          run-doctor: 'true'
+
       - name: Cache Fil-C ${{ env.FILC_VERSION }} (${{ matrix.arch }})
         id: cache-filc
         uses: actions/cache@v4
@@ -57,18 +68,21 @@ jobs:
           cd ~/filc-toolchain/filc-${FILC_VERSION}-linux-${{ matrix.arch }}
           ./setup.sh
 
-      - name: Configure & Build HEF with Fil-C + SaRCAsm
+      - name: Configure & Build HEF with Fil-C + SaRCAsm (FastCi accelerated)
         run: |
           set -euo pipefail
           FILC_CC="$HOME/filc-toolchain/filc-${FILC_VERSION}-linux-${{ matrix.arch }}/build/bin/clang"
           "$FILC_CC" --version
+          echo "FastCi C compiler launcher: ${CMAKE_C_COMPILER_LAUNCHER}"
           cmake -S . -B build-filc \
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_C_COMPILER="$FILC_CC" \
             -DCMAKE_ASM_COMPILER="$FILC_CC" \
+            -DCMAKE_C_COMPILER_LAUNCHER="$CMAKE_C_COMPILER_LAUNCHER" \
             -DHEF_ASM=ON \
             -DHEF_TESTS=ON
           cmake --build build-filc -j "$(nproc)"
+          fastci cache stats --cache-dir "$FASTCI_CACHE_DIR"
 
       - name: Verify Fil-C runtime linkage, SaRCAsm & doctor output
         run: |
@@ -91,21 +105,46 @@ jobs:
           set -euo pipefail
           ./build-filc/hef_tests
 
-      - name: Compile examples, verify byte-exact parity vs native GCC & check warm CAS
+      - name: Run HEF DAG pipeline via FastCi (cold + warm 12/12 CAS verification)
+        env:
+          HEF_BIN: ./build-filc/hef
+        run: |
+          set -euo pipefail
+          fastci validate fastci.json
+          fastci plan fastci.json
+          fastci run fastci.json \
+            --cache-dir "$FASTCI_CACHE_DIR" \
+            --verify-inputs sample \
+            --report report-cold.json \
+            --trace trace-cold.json \
+            --summary "$GITHUB_STEP_SUMMARY"
+
+          # Wipe workspace outputs and prove 12/12 FastCi CAS restoration
+          rm -rf .hef-pipeline
+          fastci run fastci.json \
+            --cache-dir "$FASTCI_CACHE_DIR" \
+            --verify-inputs sample \
+            --report report-warm.json \
+            --trace trace-warm.json
+          grep -Eq '"jobs_cached"[[:space:]]*:[[:space:]]*12' report-warm.json
+          test -f .hef-pipeline/fib_checksum.hef
+          test -f .hef-pipeline/fib_checksum.self
+          test -f .hef-pipeline/simd_dot.hef
+          test -f .hef-pipeline/classic_superset.hef
+          fastci cache stats --cache-dir "$FASTCI_CACHE_DIR"
+
+      - name: Verify byte-exact parity vs native GCC & check HEF warm CAS
         run: |
           set -euo pipefail
           mkdir -p artifacts-out
           CACHE_DIR="$PWD/artifacts-out/hef-cache"
 
-          ./build-filc/hef compile examples/fib_checksum.c -o artifacts-out/fib_checksum.hef
-          ./build-filc/hef compile examples/simd_dot.c -o artifacts-out/simd_dot.hef
-          ./build-filc/hef compile examples/classic_superset.hla -o artifacts-out/classic_superset.hef
-          ./build-filc/hef wrap artifacts-out/fib_checksum.hef -o artifacts-out/fib_checksum.self
+          cp .hef-pipeline/fib_checksum.hef \
+             .hef-pipeline/fib_checksum.self \
+             .hef-pipeline/simd_dot.hef \
+             .hef-pipeline/classic_superset.hef \
+             artifacts-out/
 
-          ./build-filc/hef verify artifacts-out/fib_checksum.hef
-          ./build-filc/hef verify artifacts-out/simd_dot.hef
-          ./build-filc/hef verify artifacts-out/classic_superset.hef
-          ./build-filc/hef verify artifacts-out/fib_checksum.self
           ./build-filc/hef inspect --json artifacts-out/fib_checksum.hef > artifacts-out/fib_inspect.json
           ./build-filc/hef inspect artifacts-out/simd_dot.hef
 
@@ -175,6 +214,15 @@ jobs:
           git checkout --detach FETCH_HEAD
           git remote set-url origin "https://github.com/${{ github.repository }}.git"
 
+      - name: Setup FastCi (reuse warm ARM64 Fil-C compiler CAS)
+        uses: seregonwar/FastCi@v0.1.1
+        with:
+          version: ${{ env.FASTCI_VERSION }}
+          variant: filc
+          enable-cmake-launcher: 'true'
+          verify-inputs: sample
+          cache-key-prefix: fastci-filc-aarch64
+
       - name: Cache Fil-C ${{ env.FILC_VERSION }} (aarch64)
         id: cache-filc
         uses: actions/cache@v4
@@ -195,17 +243,19 @@ jobs:
           cd ~/filc-toolchain/filc-${FILC_VERSION}-linux-aarch64
           ./setup.sh
 
-      - name: Build ARM64 HEF runtime with Fil-C
+      - name: Build ARM64 HEF runtime with Fil-C (FastCi CAS hit)
         run: |
           set -euo pipefail
           FILC_CC="$HOME/filc-toolchain/filc-${FILC_VERSION}-linux-aarch64/build/bin/clang"
-          cmake -S . -B build-arm64 \
+          cmake -S . -B build-filc \
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_C_COMPILER="$FILC_CC" \
             -DCMAKE_ASM_COMPILER="$FILC_CC" \
+            -DCMAKE_C_COMPILER_LAUNCHER="$CMAKE_C_COMPILER_LAUNCHER" \
             -DHEF_ASM=ON \
             -DHEF_TESTS=OFF
-          cmake --build build-arm64 -j "$(nproc)"
+          cmake --build build-filc -j "$(nproc)"
+          fastci cache stats --cache-dir "$FASTCI_CACHE_DIR"
 
       - name: Download x86_64-compiled .hef and .self binaries
         uses: actions/download-artifact@v4
@@ -226,18 +276,18 @@ jobs:
           ./arm64-out/simd_native_arm64 > arm64-out/simd_native_arm64.out
 
           # Run exact x86_64-compiled .hef and .self containers on ARM64 (NEON + Scalar + Warm CAS)
-          ./build-arm64/hef run x86_64-artifacts/fib_checksum.hef --cache-dir "$CACHE_DIR" \
+          ./build-filc/hef run x86_64-artifacts/fib_checksum.hef --cache-dir "$CACHE_DIR" \
             --report arm64-out/fib_cold.json > arm64-out/fib_arm64_cold.out
-          ./build-arm64/hef run x86_64-artifacts/fib_checksum.hef --cache-dir "$CACHE_DIR" \
+          ./build-filc/hef run x86_64-artifacts/fib_checksum.hef --cache-dir "$CACHE_DIR" \
             --report arm64-out/fib_warm.json > arm64-out/fib_arm64_warm.out
-          ./build-arm64/hef run x86_64-artifacts/fib_checksum.self --cache-dir "$CACHE_DIR" \
+          ./build-filc/hef run x86_64-artifacts/fib_checksum.self --cache-dir "$CACHE_DIR" \
             > arm64-out/fib_arm64_self.out
 
-          ./build-arm64/hef run x86_64-artifacts/simd_dot.hef --profile simd --cache-dir "$CACHE_DIR" \
+          ./build-filc/hef run x86_64-artifacts/simd_dot.hef --profile simd --cache-dir "$CACHE_DIR" \
             > arm64-out/simd_arm64_neon.out
-          ./build-arm64/hef run x86_64-artifacts/simd_dot.hef --profile scalar --cache-dir "$CACHE_DIR" \
+          ./build-filc/hef run x86_64-artifacts/simd_dot.hef --profile scalar --cache-dir "$CACHE_DIR" \
             > arm64-out/simd_arm64_scalar.out
-          ./build-arm64/hef run x86_64-artifacts/classic_superset.hef --cache-dir "$CACHE_DIR" \
+          ./build-filc/hef run x86_64-artifacts/classic_superset.hef --cache-dir "$CACHE_DIR" \
             > arm64-out/classic_arm64.out
 
           # Byte-exact cross-architecture parity checks
@@ -262,7 +312,7 @@ jobs:
           cat arm64-out/simd_arm64_neon.out
 
   native-linux:
-    name: Native Linux (${{ matrix.arch }} / ${{ matrix.cc }} / ${{ matrix.mode }})
+    name: Native Linux + FastCi (${{ matrix.arch }} / ${{ matrix.cc }} / ${{ matrix.mode }})
     runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
@@ -295,7 +345,16 @@ jobs:
           git checkout --detach FETCH_HEAD
           git remote set-url origin "https://github.com/${{ github.repository }}.git"
 
-      - name: Configure & Build
+      - name: Setup FastCi (Native + CMake compiler cache + CAS)
+        uses: seregonwar/FastCi@v0.1.1
+        with:
+          version: ${{ env.FASTCI_VERSION }}
+          variant: native
+          enable-cmake-launcher: 'true'
+          verify-inputs: sample
+          cache-key-prefix: fastci-native-${{ matrix.arch }}-${{ matrix.cc }}-${{ matrix.mode }}
+
+      - name: Configure & Build (FastCi accelerated)
         run: |
           set -euo pipefail
           BUILD_TYPE="Release"
@@ -306,21 +365,37 @@ jobs:
             -DCMAKE_BUILD_TYPE="$BUILD_TYPE" \
             -DCMAKE_C_COMPILER="${{ matrix.cc }}" \
             -DCMAKE_ASM_COMPILER="${{ matrix.cc }}" \
+            -DCMAKE_C_COMPILER_LAUNCHER="$CMAKE_C_COMPILER_LAUNCHER" \
             -DHEF_ASM=ON \
             -DHEF_SANITIZE=${{ matrix.sanitize }} \
             -DHEF_TESTS=ON
           cmake --build build-native -j "$(nproc)"
+          fastci cache stats --cache-dir "$FASTCI_CACHE_DIR"
 
-      - name: Run tests & benchmark
+      - name: Run tests, FastCi DAG pipeline & benchmark
+        env:
+          HEF_BIN: ./build-native/hef
         run: |
           set -euo pipefail
           ./build-native/hef version
           ./build-native/hef doctor --json > /dev/null
           ctest --test-dir build-native --output-on-failure
-          ./build-native/hef compile examples/fib_checksum.c -o /tmp/fib_bench.hef
-          ./build-native/hef bench /tmp/fib_bench.hef --iters 5
 
-      - name: Run Clang libFuzzer smoke suite (3 targets x 3s)
+          fastci validate fastci.json
+          fastci run fastci.json \
+            --cache-dir "$FASTCI_CACHE_DIR" \
+            --verify-inputs sample \
+            --report report-cold.json
+          rm -rf .hef-pipeline
+          fastci run fastci.json \
+            --cache-dir "$FASTCI_CACHE_DIR" \
+            --verify-inputs sample \
+            --report report-warm.json
+          grep -Eq '"jobs_cached"[[:space:]]*:[[:space:]]*12' report-warm.json
+
+          ./build-native/hef bench .hef-pipeline/fib_checksum.hef --iters 5
+
+      - name: Run Clang libFuzzer smoke suite (3 targets x 3s, FastCi accelerated)
         if: matrix.cc == 'clang' && matrix.arch == 'x86_64'
         run: |
           set -euo pipefail
@@ -328,6 +403,7 @@ jobs:
             -DCMAKE_BUILD_TYPE=RelWithDebInfo \
             -DCMAKE_C_COMPILER=clang \
             -DCMAKE_ASM_COMPILER=clang \
+            -DCMAKE_C_COMPILER_LAUNCHER="$CMAKE_C_COMPILER_LAUNCHER" \
             -DHEF_ASM=ON \
             -DHEF_FUZZ=ON \
             -DHEF_TESTS=OFF

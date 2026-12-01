@@ -58,6 +58,7 @@ dkms.conf
 build/
 build-*/
 .hef-cache/
+.hef-pipeline/
 .fastci/
 .fastci-dogfood/
 *.hef

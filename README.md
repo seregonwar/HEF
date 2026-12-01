@@ -143,9 +143,15 @@ See [`docs/hla-spec.md`](docs/hla-spec.md) for the complete opcode and SDK refer
 | `hef version` | Print HEF version, ISA, Fil-C/native build mode, SaRCAsm, `slibz`, and `sJson` versions |
 
 <details>
-<summary><strong>Example <code>fastci.json</code> Pipeline Manifest</strong></summary>
+<summary><strong>FastCi Pipeline Manifest (<code>fastci.json</code>) &amp; CI Acceleration</strong></summary>
 
-HEF ships with a [`fastci.json`](fastci.json) pipeline definition so `fastci run fastci.json` can compile, verify, wrap, and execute all example workloads incrementally with content-addressed caching.
+HEF's GitHub Actions workflow uses [`seregonwar/FastCi@v0.1.1`](https://github.com/seregonwar/FastCi) as its CMake compiler launcher (`CMAKE_C_COMPILER_LAUNCHER=fastci`) and executes the 12-job [`fastci.json`](fastci.json) DAG pipeline with content-addressed caching and `scan_c_deps` header dependency tracking:
+
+```bash
+HEF_BIN=./build-filc/hef fastci validate fastci.json
+HEF_BIN=./build-filc/hef fastci plan fastci.json
+HEF_BIN=./build-filc/hef fastci run fastci.json --verify-inputs sample
+```
 
 </details>
 

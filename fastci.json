@@ -2,52 +2,183 @@
   "version": "1",
   "name": "hef-pipeline",
   "cache_dir": ".fastci/cas",
+  "verify_inputs": "sample",
   "jobs": [
     {
-      "id": "compile-fib",
-      "name": "Compile fib_checksum.c to .hef",
-      "shell": "${HEF_BIN:-./build-filc/hef} compile examples/fib_checksum.c -o .hef-pipeline/fib_checksum.hef",
-      "inputs": ["examples/fib_checksum.c", "include/hef/sdk.h"],
-      "outputs": [".hef-pipeline/fib_checksum.hef"]
+      "id": "compile-c-${matrix.example}",
+      "matrix": {
+        "example": ["fib_checksum", "simd_dot"]
+      },
+      "cmd": [
+        "${env.HEF_BIN}",
+        "compile",
+        "examples/${matrix.example}.c",
+        "-o",
+        ".hef-pipeline/${matrix.example}.hef"
+      ],
+      "toolchain_cmd": ["${env.HEF_BIN}", "version"],
+      "inputs": ["examples/${matrix.example}.c"],
+      "critical_inputs": ["${env.HEF_BIN}", "include/hef/sdk.h"],
+      "scan_c_deps": ["examples/${matrix.example}.c"],
+      "include_dirs": ["include"],
+      "outputs": [".hef-pipeline/${matrix.example}.hef"],
+      "cpu_slots": 1,
+      "mem_mb": 128,
+      "weight": 20
     },
     {
-      "id": "compile-simd",
-      "name": "Compile simd_dot.c to .hef",
-      "shell": "${HEF_BIN:-./build-filc/hef} compile examples/simd_dot.c -o .hef-pipeline/simd_dot.hef",
-      "inputs": ["examples/simd_dot.c", "include/hef/sdk.h"],
-      "outputs": [".hef-pipeline/simd_dot.hef"]
-    },
-    {
-      "id": "compile-hla",
-      "name": "Compile classic_superset.hla to .hef",
-      "shell": "${HEF_BIN:-./build-filc/hef} compile examples/classic_superset.hla -o .hef-pipeline/classic_superset.hef",
-      "inputs": ["examples/classic_superset.hla"],
-      "outputs": [".hef-pipeline/classic_superset.hef"]
-    },
-    {
-      "id": "verify-all",
-      "name": "Verify .hef containers and wrap .self",
-      "deps": ["compile-fib", "compile-simd", "compile-hla"],
-      "shell": "${HEF_BIN:-./build-filc/hef} verify .hef-pipeline/fib_checksum.hef && ${HEF_BIN:-./build-filc/hef} verify .hef-pipeline/simd_dot.hef && ${HEF_BIN:-./build-filc/hef} verify .hef-pipeline/classic_superset.hef && ${HEF_BIN:-./build-filc/hef} wrap .hef-pipeline/fib_checksum.hef -o .hef-pipeline/fib_checksum.self",
-      "inputs": [
-        ".hef-pipeline/fib_checksum.hef",
-        ".hef-pipeline/simd_dot.hef",
+      "id": "compile-hla-classic_superset",
+      "cmd": [
+        "${env.HEF_BIN}",
+        "compile",
+        "examples/classic_superset.hla",
+        "-o",
         ".hef-pipeline/classic_superset.hef"
       ],
-      "outputs": [".hef-pipeline/fib_checksum.self"]
+      "toolchain_cmd": ["${env.HEF_BIN}", "version"],
+      "inputs": ["examples/classic_superset.hla"],
+      "critical_inputs": ["${env.HEF_BIN}"],
+      "outputs": [".hef-pipeline/classic_superset.hef"],
+      "cpu_slots": 1,
+      "mem_mb": 128,
+      "weight": 15
     },
     {
-      "id": "run-all",
-      "name": "Execute .hef and .self through Host Runtime",
-      "deps": ["verify-all"],
-      "shell": "${HEF_BIN:-./build-filc/hef} run .hef-pipeline/fib_checksum.hef --cache-dir .hef-pipeline/cache && ${HEF_BIN:-./build-filc/hef} run .hef-pipeline/simd_dot.hef --cache-dir .hef-pipeline/cache && ${HEF_BIN:-./build-filc/hef} run .hef-pipeline/classic_superset.hef --cache-dir .hef-pipeline/cache && ${HEF_BIN:-./build-filc/hef} run .hef-pipeline/fib_checksum.self --cache-dir .hef-pipeline/cache",
-      "inputs": [
+      "id": "wrap-fib-self",
+      "needs": ["compile-c-fib_checksum"],
+      "cmd": [
+        "${env.HEF_BIN}",
+        "wrap",
         ".hef-pipeline/fib_checksum.hef",
-        ".hef-pipeline/simd_dot.hef",
-        ".hef-pipeline/classic_superset.hef",
+        "-o",
         ".hef-pipeline/fib_checksum.self"
       ],
-      "outputs": []
+      "toolchain_cmd": ["${env.HEF_BIN}", "version"],
+      "inputs": [".hef-pipeline/fib_checksum.hef"],
+      "critical_inputs": ["${env.HEF_BIN}"],
+      "outputs": [".hef-pipeline/fib_checksum.self"],
+      "cpu_slots": 1,
+      "mem_mb": 64,
+      "weight": 10
+    },
+    {
+      "id": "verify-hef-${matrix.target}",
+      "matrix": {
+        "target": ["fib_checksum", "simd_dot", "classic_superset"]
+      },
+      "needs": [
+        "compile-c-fib_checksum",
+        "compile-c-simd_dot",
+        "compile-hla-classic_superset"
+      ],
+      "cmd": [
+        "${env.HEF_BIN}",
+        "verify",
+        ".hef-pipeline/${matrix.target}.hef"
+      ],
+      "toolchain_cmd": ["${env.HEF_BIN}", "version"],
+      "inputs": [".hef-pipeline/${matrix.target}.hef"],
+      "critical_inputs": ["${env.HEF_BIN}"],
+      "cpu_slots": 1,
+      "mem_mb": 64,
+      "weight": 10
+    },
+    {
+      "id": "verify-fib-self",
+      "needs": ["wrap-fib-self"],
+      "cmd": [
+        "${env.HEF_BIN}",
+        "verify",
+        ".hef-pipeline/fib_checksum.self"
+      ],
+      "toolchain_cmd": ["${env.HEF_BIN}", "version"],
+      "inputs": [".hef-pipeline/fib_checksum.self"],
+      "critical_inputs": ["${env.HEF_BIN}"],
+      "cpu_slots": 1,
+      "mem_mb": 64,
+      "weight": 10
+    },
+    {
+      "id": "run-fib-hef",
+      "needs": ["verify-hef-fib_checksum"],
+      "cmd": [
+        "${env.HEF_BIN}",
+        "run",
+        ".hef-pipeline/fib_checksum.hef",
+        "--cache-dir",
+        ".hef-pipeline/hef-cas",
+        "--report",
+        ".hef-pipeline/fib_checksum.report.json"
+      ],
+      "toolchain_cmd": ["${env.HEF_BIN}", "version"],
+      "inputs": [".hef-pipeline/fib_checksum.hef"],
+      "critical_inputs": ["${env.HEF_BIN}"],
+      "outputs": [".hef-pipeline/fib_checksum.report.json"],
+      "cpu_slots": 1,
+      "mem_mb": 128,
+      "weight": 25
+    },
+    {
+      "id": "run-simd-hef",
+      "needs": ["verify-hef-simd_dot"],
+      "cmd": [
+        "${env.HEF_BIN}",
+        "run",
+        ".hef-pipeline/simd_dot.hef",
+        "--profile",
+        "simd",
+        "--cache-dir",
+        ".hef-pipeline/hef-cas",
+        "--report",
+        ".hef-pipeline/simd_dot.report.json"
+      ],
+      "toolchain_cmd": ["${env.HEF_BIN}", "version"],
+      "inputs": [".hef-pipeline/simd_dot.hef"],
+      "critical_inputs": ["${env.HEF_BIN}"],
+      "outputs": [".hef-pipeline/simd_dot.report.json"],
+      "cpu_slots": 1,
+      "mem_mb": 128,
+      "weight": 25
+    },
+    {
+      "id": "run-hla-hef",
+      "needs": ["verify-hef-classic_superset"],
+      "cmd": [
+        "${env.HEF_BIN}",
+        "run",
+        ".hef-pipeline/classic_superset.hef",
+        "--cache-dir",
+        ".hef-pipeline/hef-cas",
+        "--report",
+        ".hef-pipeline/classic_superset.report.json"
+      ],
+      "toolchain_cmd": ["${env.HEF_BIN}", "version"],
+      "inputs": [".hef-pipeline/classic_superset.hef"],
+      "critical_inputs": ["${env.HEF_BIN}"],
+      "outputs": [".hef-pipeline/classic_superset.report.json"],
+      "cpu_slots": 1,
+      "mem_mb": 128,
+      "weight": 20
+    },
+    {
+      "id": "run-fib-self",
+      "needs": ["verify-fib-self", "run-fib-hef"],
+      "cmd": [
+        "${env.HEF_BIN}",
+        "run",
+        ".hef-pipeline/fib_checksum.self",
+        "--cache-dir",
+        ".hef-pipeline/hef-cas",
+        "--report",
+        ".hef-pipeline/fib_self.report.json"
+      ],
+      "toolchain_cmd": ["${env.HEF_BIN}", "version"],
+      "inputs": [".hef-pipeline/fib_checksum.self"],
+      "critical_inputs": ["${env.HEF_BIN}"],
+      "outputs": [".hef-pipeline/fib_self.report.json"],
+      "cpu_slots": 1,
+      "mem_mb": 128,
+      "weight": 20
     }
   ]
 }
