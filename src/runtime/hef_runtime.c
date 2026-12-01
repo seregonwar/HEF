@@ -131,7 +131,9 @@ hef_status_t hef_runtime_run_file(const char *path,
      *    - Linux x86_64/ARM64 CLI .hef (no VM-only hostcalls, !force_vm): W^X static ELF64 + CAS
      *    - macOS Apple Silicon ARM64 CLI .hef (no VM-only hostcalls, !force_vm):
      *        W^X MH_PIE Mach-O 64-bit with embedded SHA-256 ad-hoc LC_CODE_SIGNATURE + CAS
-     *    - GUI/Resources/KV/Sig .hef (all OSes), Windows/macOS x86_64, or force_vm:
+     *    - Windows x64 CLI .hef (no VM-only hostcalls, !force_vm):
+     *        W^X RIP-relative PE32+ (.exe) with DYNAMIC_BASE + NX_COMPAT + CAS
+     *    - GUI/Resources/KV/Sig .hef (all OSes), unsupported host ISA/OS, or force_vm:
      *        Canonical HLA VM + FastCi CAS */
     bool has_ui   = (cont.fpm.mandatory_caps & HEF_CAP_UI) != 0U;
     bool needs_vm = has_ui || eff.force_vm ||

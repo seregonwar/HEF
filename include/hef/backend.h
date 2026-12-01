@@ -1,4 +1,4 @@
-/* HEF - Native machine-code backends (x86-64 & ARM64) and W^X ELF64 emitter.
+/* HEF - Native machine-code backends (x86-64 & ARM64) and W^X native emitters (ELF64, Mach-O64, PE32+).
  * Copyright (c) 2026 Seregon. SPDX-License-Identifier: GPL-3.0-only
  */
 #ifndef HEF_BACKEND_H
@@ -51,7 +51,7 @@ typedef struct {
     hef_exe_format_t  exe_format;
     hef_opt_profile_t profile;
     uint64_t          hw_features;     /* Active HEF_HW_FEAT_* bits */
-    uint8_t          *elf_bytes;       /* Owned standalone W^X native binary (ELF64 or Mach-O64) */
+    uint8_t          *elf_bytes;       /* Owned standalone W^X native binary (ELF64, Mach-O64, or PE32+) */
     size_t            elf_len;
     uint32_t          code_bytes;
     uint32_t          rodata_bytes;

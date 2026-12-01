@@ -1,7 +1,7 @@
 /* HEF - Canonical HLA Deterministic Virtual Machine (Cross-Platform & GUI Runtime).
  * Executes verified Canonical HLA bytecode on Windows, macOS, and Linux with exact
  * 64-bit wraparound arithmetic, HEF_TRAP_DIV_ZERO=136 parity, IEEE-754 f32x4 SIMD,
- * sandboxed 64 KiB scratchpad, and portable HEF SDK ABI v1.1 UI hostcalls.
+ * sandboxed 64 KiB scratchpad, and portable HEF SDK ABI v1.1/v1.2 hostcalls.
  * Copyright (c) 2026 Seregon. SPDX-License-Identifier: GPL-3.0-only
  */
 #include "hef/vm.h"

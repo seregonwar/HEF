@@ -73,13 +73,14 @@ Once installed, **double-click `hef-showcase.hef`** (the exact same single Ed255
 ./build-filc/hef verify --require-sig --pubkey release.pub hef-showcase.self
 ```
 
-### 2. Execute Natively on `x86_64` or Copy the Exact `.hef` to `aarch64`
+### 2. Execute Natively Across OSes & Architectures (Cold AOT -> Warm CAS Reuse)
 
 ```bash
-# Cold launch: verifies container + Fast Path Map, emits W^X native ELF64, stores in FastCi CAS
+# Cold launch: verifies container + Fast Path Map, emits W^X native executable
+# (ELF64 on Linux, Mach-O 64-bit on macOS ARM64, PE32+ on Windows x64), stores in FastCi CAS
 ./build-filc/hef run fib_checksum.hef --cache-dir .hef-cache --report cold.json
 
-# Warm launch: verifies BLAKE3-256 cache digest and executes native ELF64 directly (0 translated insts)
+# Warm launch: verifies BLAKE3-256 cache digest and executes cached native binary directly (0 translated insts)
 ./build-filc/hef run fib_checksum.hef --cache-dir .hef-cache --report warm.json
 
 # Compare SIMD (SSE2 / NEON) vs Scalar vs native GCC -O2 bit-for-bit
@@ -102,19 +103,21 @@ gcc -O2 -Iinclude examples/simd_dot.c -o simd_native && ./simd_native
 ```mermaid
 flowchart TD
   Src["Portable C (include/hef/sdk.h)  /  HLA Classic & Superset"]
-  Src --> FE["HEF Compiler Frontend + Superset Lowering + Verifier"]
-  FE --> Pkg["HEF Container (.hef / .self) · sJson Manifest · Fast Path Map (FPM1) · slibz LZ4"]
-  Pkg --> RT["HEF Host Runtime (Fil-C Memory-Safe + SaRCAsm Kernels)"]
-  RT --> CAS{"FastCi CAS Lookup\n(BLAKE3-256 Key + Native Digest Verify)"}
-  CAS -->|Warm Hit| Exec["Direct Native W^X ELF64 Execution (0 Translated Insts)"]
+  Src --> FE["HEF Compiler Frontend + Superset Lowering + Optimizer + Verifier"]
+  FE --> Pkg["HEF Container (.hef / .self) · sJson Manifest · FPM1 · HRES · Ed25519 SIG1"]
+  Pkg --> RT["HEF Host Runtime (Fil-C / Native C11 + SaRCAsm Kernels)"]
+  RT --> Route{"CLI AOT Path vs GUI / SDK v1.2 Path"}
+  Route -->|CLI Workloads| CAS{"FastCi CAS Lookup\n(BLAKE3-256 Key + Native Digest Verify)"}
+  CAS -->|Warm Hit| Exec["Direct W^X Native Execution (ELF64 · Mach-O64 · PE32+ · 0 Translated Insts)"]
   CAS -->|Cold Miss| BE["Native Backend (x86_64 SSE2/Scalar · aarch64 NEON/Scalar)"]
-  BE --> ELF["Strict W^X ELF64 Emitter (PF_R|PF_X · PF_R · NX PT_GNU_STACK)"]
-  ELF --> CAS
+  BE --> Emit["Strict W^X Emitter (ELF64 · Mach-O64 + LC_CODE_SIGNATURE · PE32+)"]
+  Emit --> CAS
+  Route -->|GUI / HRES / KV| VM["Canonical HLA VM + FastCi CAS + Native Win32 / Cocoa / X11 Window"]
 ```
 
 ### Ecosystem & Platform Targets
 
-Built under `-Wall -Wextra -Werror -Wpedantic -Wshadow -Wconversion -Wsign-conversion -Wstrict-prototypes -Wmissing-prototypes -Wformat=2 -Wundef -fno-common` with zero external runtime dependencies beyond **[FastCi](https://github.com/seregonwar/FastCi)** (CAS, BLAKE3-256, CRC32C, subprocess PAL, atomic I/O), **[slibz](https://github.com/seregonwar/slibz)** (`.slz` LZ4 section compression), and **[sJson](https://github.com/seregonwar/sJson)** (arena-backed manifest, cache metadata, and JSON reports):
+Built under `-Wall -Wextra -Werror -Wpedantic -Wshadow -Wconversion -Wsign-conversion -Wstrict-prototypes -Wmissing-prototypes -Wformat=2 -Wundef -fno-common` with zero external runtime dependencies beyond **[FastCi](https://github.com/seregonwar/FastCi)** (CAS, BLAKE3-256, CRC32C, subprocess PAL, atomic I/O), **[slibz](https://github.com/seregonwar/slibz)** (`.slz` LZ4 compression for `.self` wrappers, CAS blobs, and legacy resource archives), and **[sJson](https://github.com/seregonwar/sJson)** (arena-backed manifest, cache metadata, KV state, and JSON reports):
 
 | Target | Toolchain & Safety Runtime | Assembly Kernels | Native Code Generation & Desktop UI |
 | --- | --- | --- | --- |
@@ -124,21 +127,22 @@ Built under `-Wall -Wextra -Werror -Wpedantic -Wshadow -Wconversion -Wsign-conve
 | **macOS `arm64`** | Apple Clang (`-Wall -Wextra -Werror`, ARC ObjC) | Portable C11 + FastCi Darwin ARM64 | Native **W^X `MH_PIE` Mach-O 64-bit** (`LC_CODE_SIGNATURE`) + Canonical HLA VM + Native **Cocoa / CoreGraphics** Window (`HEF Runner.app`) |
 | **Windows `x86_64`** | MSVC (`/W4 /WX`, Win32 GUI Subsystem) | Portable C11 + FastCi MASM64 | Native **W^X PE32+ (`.exe`)** (`DYNAMIC_BASE \| HIGH_ENTROPY_VA \| NX_COMPAT`) + Canonical HLA VM + Native **Win32** Window (`hef-launcher.exe`) |
 
-**SaRCAsm hardware kernels** (differentially verified against pure C11 references in `src/core/asm_ref.c`):
-- `hef_asm_fpm_fold32` — structural Fast Path Map rolling fold checksum;
-- `hef_asm_vec4_fma_f32` — 4-wide IEEE-754 float32 multiply-add parity kernel;
-- `hef_asm_mem_zero64` — aligned 64-bit bulk zeroing kernel;
-- `hef_asm_mix64` — SplitMix64 hash mixing kernel.
+**SaRCAsm hardware kernels** (`include/hef/asm_kernels.h`, differentially verified against pure C11 references in `src/core/asm_ref.c`):
+- `hef_asm_hla_checksum` — structural 64-bit checksum over Canonical HLA instruction words;
+- `hef_asm_scan_opcodes` — single-pass 4-class `[ALU, MEM, CTRL, SIMD]` opcode histogram scanner for Fast Path Map generation;
+- `hef_asm_vec4_f32_add` — 4-wide IEEE-754 float32 vector addition kernel (SSE2 / NEON);
+- `hef_asm_vec4_f32_mul` — 4-wide IEEE-754 float32 vector multiplication kernel (SSE2 / NEON);
+- `hef_asm_xor_fold32` — 32-bit rolling XOR-fold checksum for Fast Path Map verification.
 
 ---
 
 ## HLA & Dual Modes
 
-**HLA (*High-Level Assembly*)** defines an ISA-independent instruction set with 32 64-bit scalar virtual registers (`r0..r31`), 16 128-bit float32 vector registers (`v0..v15`), bounded scratch memory, and exact deterministic semantics:
+**HLA (*High-Level Assembly*)** defines an ISA-independent instruction set with 16 64-bit scalar virtual registers (`r0..r15`), 8 128-bit float32 vector registers (`v0..v7`), a 64 KiB local frame limit, 64 KiB linear scratch memory, and exact deterministic semantics:
 
-- **HLA Classic**: Explicit low-level control over scalar ALU, shifts, comparisons, loads/stores, branches, calls, hostcalls, and 4-wide IEEE-754 float32 SIMD operations.
-- **HLA Superset**: Higher-level primitives (`SUPER_MADD`, `SUPER_MIN`, `SUPER_MAX`, `SUPER_VEC_FMA`, `SUPER_VEC_DOT`, `SUPER_MEM_ZERO`) that lower canonically into the shared Canonical HLA representation before verification and backend emission.
-- **Deterministic Semantics Across ISAs**: Two's-complement wrap-around arithmetic, identical `INT64_MIN / -1` and division-by-zero trap (`exit 136`) behavior across `x86_64` and `aarch64`, and bit-exact IEEE-754 pairwise vector reductions (`(p0 + p1) + (p2 + p3)`) matching native `gcc -O2`.
+- **HLA Classic**: Explicit low-level control over scalar ALU, shifts, signed/unsigned comparisons, frame & scratch loads/stores, branches, calls, hostcalls, and 4-wide IEEE-754 float32 SIMD operations.
+- **HLA Superset**: Higher-level primitives (`SUPER_MADD`, `SUPER_MIN_I64`, `SUPER_MAX_I64`, `SUPER_VEC_FMA`, `SUPER_VEC_DOT`, `SUPER_MEM_ZERO`) that lower canonically into the shared Canonical HLA representation before optimization, verification, and backend emission.
+- **Deterministic Semantics Across ISAs**: Two's-complement wrap-around arithmetic, identical `INT64_MIN / -1` and division-by-zero trap (`exit 136`) behavior across `x86_64`, `aarch64`, and the VM, and bit-exact IEEE-754 pairwise vector reductions (`(p0 + p1) + (p2 + p3)`) matching native `gcc -O2`.
 
 See [`docs/hla-spec.md`](docs/hla-spec.md) for the complete opcode and SDK reference.
 
@@ -146,10 +150,11 @@ See [`docs/hla-spec.md`](docs/hla-spec.md) for the complete opcode and SDK refer
 
 ## Persistent Caching & Security
 
-- **Multi-Factor BLAKE3-256 Cache Keys**: Indexed over `(hef_container_blake3, hla_version, backend_version, target_isa, effective_hw_caps, os_abi, runtime_abi, optimization_profile)` inside a **FastCi CAS** store.
-- **Tamper Detection & Auto-Heal**: Every warm launch re-hashes the cached native ELF64 against its recorded `native_blake3`. Under `--strict-cache`, tampering fails closed (`HEF_ERR_CACHE_TAMPER`); in default mode, HEF cleanly retranslates and atomically replaces the corrupted binary (`cache_healed = true`).
-- **Strict W^X Native Emission**: Emitted ELF64 binaries strictly separate `PF_R|PF_X` code, `PF_R` read-only data, and `PF_R|PF_W` non-executable `PT_GNU_STACK`. No `RWX` mappings are ever created.
-- **Cross-Architecture CI Verification**: Every push builds with Fil-C on both `ubuntu-24.04` (`x86_64`) and `ubuntu-24.04-arm` (`aarch64`), uploads the `.hef` and `.self` binaries compiled on `x86_64`, executes them on `aarch64`, and asserts **byte-exact `diff -u` parity** across x86-64 native GCC, ARM64 native GCC, ARM64 NEON, ARM64 Scalar, `.self`, and zero-translation warm cache hits.
+- **Multi-Factor BLAKE3-256 Cache Keys**: Indexed over `(hef_container_blake3, hla_major, hla_minor, compiler_version, backend_version, target_isa, cpu_features, os_abi, runtime_abi, optimization_profile)` inside a **FastCi CAS** store.
+- **Ed25519 Code Signing & Verification**: Pure-C11 **RFC 8032 Ed25519** (`SIG1`) signs the canonical digest of all non-signature sections and header metadata; `hef_container_decode` auto-verifies present signatures (`HEF_ERR_SIG` on failure), and `--require-sig` / `--pubkey` enforce trusted signers.
+- **Tamper Detection & Auto-Heal**: Every warm launch re-hashes the cached native executable (`.elf`, `.macho`, or `.exe`) against its recorded `native_blake3`. Under `--strict-cache`, tampering fails closed (`HEF_ERR_CACHE_TAMPER`); in default mode, HEF cleanly retranslates and atomically replaces the corrupted binary (`cache_healed = true`).
+- **Strict W^X Native Emission**: No `RWX` mappings are ever created — emitted **ELF64** separates `PT_LOAD (PF_R|PF_X)` code+rodata, `PT_LOAD (PF_R|PF_W)` scratch, and `PT_GNU_STACK (PF_R|PF_W)`; **Mach-O 64-bit** separates `__PAGEZERO`, `__TEXT (R|X)`, `__DATA (R|W)`, `__LINKEDIT (R)` with embedded SHA-256 `LC_CODE_SIGNATURE`; **PE32+** separates `.text (R|X)`, `.rdata (R)`, `.data (R|W)` with `HIGH_ENTROPY_VA | DYNAMIC_BASE | NX_COMPAT`.
+- **Cross-Architecture CI Verification**: Every push builds with Fil-C on both `ubuntu-24.04` (`x86_64`) and `ubuntu-24.04-arm` (`aarch64`), plus native macOS `arm64` and Windows `x64`, uploads the `.hef` and `.self` binaries compiled on `x86_64`, executes them on `aarch64`, and asserts **byte-exact `diff -u` parity** across x86-64 native GCC, ARM64 native GCC, ARM64 NEON, ARM64 Scalar, `.self`, and zero-translation warm cache hits.
 
 ---
 
@@ -157,17 +162,17 @@ See [`docs/hla-spec.md`](docs/hla-spec.md) for the complete opcode and SDK refer
 
 | Command | Purpose |
 | --- | --- |
-| `hef compile <in.c\|in.hla> -o <out.hef>` | Compile portable C or HLA (Classic/Superset) into a verified `.hef` container (`--app-id`, `--resource [NAME=]PATH`, `--sign-key`, `--signer`) |
-| `hef keygen -o <secret.key> [--pub <key.pub>]` | Generate a pure-C11 RFC 8032 Ed25519 keypair via OS CSPRNG |
+| `hef compile <in.c\|in.hla> -o <out.hef>` | Compile portable C or HLA (Classic/Superset) into a verified `.hef` container (`--app-id`, `--resource [NAME=]PATH`, `--resources PATH`, `--policy NAME`, `--sign-key`, `--signer`, `--no-opt`) |
+| `hef keygen -o <prefix\|secret.key> [--pub <key.pub>]` | Generate a pure-C11 RFC 8032 Ed25519 keypair via OS CSPRNG (`-o <prefix>` writes `<prefix>.key` + `<prefix>.pub`) |
 | `hef sign <in.hef> -k <secret.key> [-o <out.hef>] [--signer NAME]` | Sign a `.hef` container with Ed25519 (`HEF_SEC_SIGNATURE`) |
-| `hef run <file.hef\|file.self> [opts]` | Translate (cold) or reuse FastCi CAS (warm) and execute (`--profile simd\|scalar`, `--vm`, `--require-sig`, `--pubkey`, `--headless-frames N`, `--cache-dir`, `--strict-cache`, `--emit-native`, `--report`, `--json`) |
-| `hef-launcher [--inspect] [--require-sig] [--pubkey KEY] <file.hef\|file.self>` | Native desktop double-click launcher (Win32 / Cocoa / X11) with built-in Container Inspector, Ed25519 badge, HRES listing, CLI Output Viewer, and persistent FastCi CAS cache |
+| `hef run <file.hef\|file.self> [opts]` | Translate (cold) or reuse FastCi CAS (warm) and execute (`--profile simd\|scalar`, `--vm`, `--require-sig`, `--pubkey`, `--headless-frames N`, `--cache-dir`, `--no-cache`, `--strict-cache`, `--emit-native`, `--report`, `--json`) |
+| `hef-launcher [opts] <file.hef\|file.self>` | Native desktop double-click launcher (Win32 / Cocoa / X11) with built-in Container Inspector, Ed25519 badge, HRES listing, CLI Output Viewer, and persistent FastCi CAS cache (`--inspect`, `--cache DIR`, `--require-sig`, `--pubkey KEY`, `--headless-frames N`, `--version`) |
 | `hef inspect <file.hef\|file.self> [--json]` | Inspect manifest, BLAKE3-256 digest, sections, Ed25519 signature, embedded HRES assets, capabilities, and Fast Path Map |
 | `hef verify <file.hef\|file.self> [--require-sig] [--pubkey KEY]` | Cryptographically verify CRC32C, BLAKE3-256, optional/mandatory Ed25519 signature, Fast Path Map, and HLA verifier invariants |
-| `hef wrap <in.hef> -o <out.self>` | Wrap a `.hef` container in a tamper-evident `.self` envelope |
+| `hef wrap <in.hef> -o <out.self> [--policy NAME]` | Wrap a `.hef` container in a tamper-evident `.self` archive |
 | `hef unwrap <in.self> -o <out.hef>` | Verify and extract the inner `.hef` container from a `.self` file |
-| `hef cache <stats\|gc\|clear>` | Inspect FastCi CAS cache metrics, enforce `--max-bytes`, or purge cached native binaries |
-| `hef bench <file.hef> [--iters N] [--json]` | Benchmark cold AOT translation vs warm zero-translation native execution |
+| `hef cache <stats\|gc\|clear> [--cache-dir DIR] [--max-bytes N]` | Inspect FastCi CAS cache metrics, enforce `--max-bytes`, or purge cached native binaries |
+| `hef bench <file.hef> [--iters N] [--cache-dir DIR] [--profile simd\|scalar] [--json]` | Benchmark cold AOT translation vs warm zero-translation native execution |
 | `hef doctor [--json]` | Report host ISA, CPU SIMD capabilities, ELF64/Mach-O64/PE32+ native backend, Ed25519, Fil-C runtime, and SaRCAsm status |
 | `hef version` | Print HEF version, ISA, Fil-C/native build mode, SaRCAsm, `slibz`, and `sJson` versions |
 
@@ -226,6 +231,19 @@ cmake -S . -B build-fuzz -DCMAKE_BUILD_TYPE=RelWithDebInfo \
 cmake --build build-fuzz -j
 ```
 
+**With Native macOS (`arm64`) or Windows (`x64` MSVC):**
+
+```bash
+# macOS Apple Silicon (builds hef, hef-launcher, and native Mach-O 64-bit backend)
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DHEF_TESTS=ON
+cmake --build build -j && ctest --test-dir build --output-on-failure
+
+# Windows x64 MSVC (builds hef.exe, hef-launcher.exe, and native PE32+ backend)
+cmake -S . -B build -A x64 -DHEF_TESTS=ON
+cmake --build build --config Release --parallel
+ctest --test-dir build -C Release --output-on-failure
+```
+
 ---
 
 ## Documentation
@@ -233,9 +251,9 @@ cmake --build build-fuzz -j
 | Document | Topics Covered |
 | --- | --- |
 | [`docs/architecture-paper.md`](docs/architecture-paper.md) | Original HEF technical paper and architectural proposal |
-| [`docs/hef-format.md`](docs/hef-format.md) | `.hef` binary container layout, `FPM1` Fast Path Map, `.self` wrapper, CAS keys & W^X ELF64 |
-| [`docs/hla-spec.md`](docs/hla-spec.md) | Canonical HLA Classic & Superset opcodes, deterministic semantics, verifier & C SDK |
-| [`SECURITY.md`](SECURITY.md) | Fil-C memory safety, W^X enforcement, cache tamper resistance, fuzzing & reporting |
+| [`docs/hef-format.md`](docs/hef-format.md) | `.hef` container layout (`HEF\0`), `FPM1`, `HRES`, Ed25519 `SIG1`, `.self` wrapper, CAS keys & W^X ELF64 / Mach-O 64-bit / PE32+ |
+| [`docs/hla-spec.md`](docs/hla-spec.md) | Canonical HLA Classic & Superset opcodes, deterministic semantics, verifier & C SDK (ABI v1.2) |
+| [`SECURITY.md`](SECURITY.md) | Fil-C memory safety, W^X enforcement, Ed25519 signing, cache tamper resistance, fuzzing & reporting |
 
 ---
 
