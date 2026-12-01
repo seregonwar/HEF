@@ -477,7 +477,7 @@ static void test_runtime_e2e_cache_parity_and_traps(void) {
     char bin_rel[128];
     char bin_path[FCI_MAX_PATH];
     if (cold.used_vm) {
-        (void)snprintf(bin_rel, sizeof(bin_rel), "meta/%s.json", key_hex);
+        (void)snprintf(bin_rel, sizeof(bin_rel), "hef-meta/%s.json", key_hex);
     } else {
         (void)snprintf(bin_rel, sizeof(bin_rel), "bin/%s.elf", key_hex);
     }

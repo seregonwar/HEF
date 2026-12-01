@@ -357,6 +357,8 @@ static int run_launcher(int argc, char **argv) {
     bool was_self = hef_is_self_buffer(raw, raw_len);
     hef_container_t cont;
     fci_digest_t dig;
+    memset(&cont, 0, sizeof(cont));
+    memset(&dig, 0, sizeof(dig));
     hef_err_t err;
     memset(&err, 0, sizeof(err));
     hef_status_t st;
