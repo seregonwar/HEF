@@ -17,15 +17,10 @@
 #  if defined(_MSC_VER)
 #    pragma comment(lib, "bcrypt.lib")
 #  endif
-#elif defined(__APPLE__)
-#  include <stdlib.h>
-#elif defined(__linux__)
+#else
 #  include <errno.h>
 #  include <fcntl.h>
 #  include <unistd.h>
-#  if !defined(__FILC__) && defined(__GLIBC__)
-#    include <sys/random.h>
-#  endif
 #endif
 
 /* ============================================================================
@@ -105,9 +100,6 @@ hef_status_t hef_random_bytes(uint8_t *out, size_t len, hef_err_t *err) {
         return hef_err_set(err, HEF_ERR_IO, "BCryptGenRandom failed (status=0x%08lx)",
                            (unsigned long)st);
     }
-    return HEF_OK;
-#elif defined(__APPLE__)
-    arc4random_buf(out, len);
     return HEF_OK;
 #else
     size_t got = 0U;

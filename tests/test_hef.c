@@ -1125,9 +1125,9 @@ static void test_ed25519_hres_kv_and_c_frontend_v020(void) {
     HEF_CHECK(r1.signed_valid && r1.resource_count == 2U, "result metadata reports signed + 2 res");
 
     /* Expected: sw = sum_{i=0..7} (i + 10*(1+(i&3))) = 28 + 200 = 228;
-     * w0 = LE uint64("HEFRES01") = 0x3130534552464548 = 3544425731572450632 */
-    static const char k_exp1[] = "228\n2\n8\n8\n3544425731572450632\n1\n1\n1\n";
-    static const char k_exp2[] = "228\n2\n8\n8\n3544425731572450632\n1\n1\n2\n";
+     * w0 = LE uint64("HEFRES01") = 0x3130534552464548 = 3544424463938766152 */
+    static const char k_exp1[] = "228\n2\n8\n8\n3544424463938766152\n1\n1\n1\n";
+    static const char k_exp2[] = "228\n2\n8\n8\n3544424463938766152\n1\n1\n2\n";
     HEF_CHECK(r1.stdout_buf != NULL && strcmp(r1.stdout_buf, k_exp1) == 0,
               "app1 run #1 stdout mismatch (switch/do-while/HRES/Ed25519/KV=1)");
     HEF_CHECK(r2.stdout_buf != NULL && strcmp(r2.stdout_buf, k_exp2) == 0,
@@ -1152,7 +1152,7 @@ static void test_ed25519_hres_kv_and_c_frontend_v020(void) {
     ro2.capture_output = true;
     hef_run_result_t r_iso;
     HEF_CHECK(hef_runtime_run_file(app2_path, &ro2, &r_iso, &err) == HEF_OK, "run app2");
-    static const char k_exp_iso[] = "228\n2\n8\n8\n3544425731572450632\n0\n1\n1\n";
+    static const char k_exp_iso[] = "228\n2\n8\n8\n3544424463938766152\n0\n1\n1\n";
     HEF_CHECK(r_iso.stdout_buf != NULL && strcmp(r_iso.stdout_buf, k_exp_iso) == 0,
               "app2 KV store must be isolated from app1 (runs==1, sig==0)");
     hef_run_result_free(&r_iso);
