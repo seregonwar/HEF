@@ -35,7 +35,7 @@ static void print_usage(void) {
         "          [--no-cache] [--strict-cache] [--emit-native PATH] [--json] [--report PATH]\n"
         "  hef inspect <file.hef|file.self> [--json]\n"
         "  hef verify <file.hef|file.self> [--require-sig] [--pubkey KEY.pub]\n"
-        "  hef keygen -o <prefix>\n"
+        "  hef keygen -o <prefix> | -o <secret.key> --pub <public.pub>\n"
         "  hef sign <in.hef> -k <secret.key> [-o <out.hef>] [--signer NAME]\n"
         "  hef wrap <in.hef> -o <out.self> [--policy P]\n"
         "  hef unwrap <in.self> -o <out.hef>\n"
@@ -536,10 +536,14 @@ static int cmd_verify(int argc, char **argv) {
 }
 
 static int cmd_keygen(int argc, char **argv) {
-    const char *prefix = NULL;
+    const char *prefix   = NULL;
+    const char *pub_out  = NULL;
     for (int i = 0; i < argc; ++i) {
         if (strcmp(argv[i], "-o") == 0 && i + 1 < argc) {
             prefix = argv[++i];
+        } else if ((strcmp(argv[i], "--pub") == 0 || strcmp(argv[i], "--pubkey") == 0) &&
+                   i + 1 < argc) {
+            pub_out = argv[++i];
         } else if (argv[i][0] != '-' && prefix == NULL) {
             prefix = argv[i];
         } else {
@@ -548,7 +552,7 @@ static int cmd_keygen(int argc, char **argv) {
         }
     }
     if (prefix == NULL || prefix[0] == '\0') {
-        fprintf(stderr, "hef keygen: requires -o <prefix>\n");
+        fprintf(stderr, "hef keygen: requires -o <prefix> (or -o <secret.key> --pub <public.pub>)\n");
         return 2;
     }
 
@@ -564,8 +568,13 @@ static int cmd_keygen(int argc, char **argv) {
 
     char sec_path[FCI_MAX_PATH];
     char pub_path[FCI_MAX_PATH];
-    snprintf(sec_path, sizeof(sec_path), "%s.key", prefix);
-    snprintf(pub_path, sizeof(pub_path), "%s.pub", prefix);
+    if (pub_out != NULL && pub_out[0] != '\0') {
+        snprintf(sec_path, sizeof(sec_path), "%s", prefix);
+        snprintf(pub_path, sizeof(pub_path), "%s", pub_out);
+    } else {
+        snprintf(sec_path, sizeof(sec_path), "%s.key", prefix);
+        snprintf(pub_path, sizeof(pub_path), "%s.pub", prefix);
+    }
 
     st = hef_key_save_hex(sec_path, sec, sizeof(sec),
                           "# HEF Ed25519 Secret Key (keep private)", &err);

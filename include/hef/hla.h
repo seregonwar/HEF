@@ -176,7 +176,7 @@ typedef struct {
     uint8_t        *rodata;
     uint32_t        rodata_len;
     uint32_t        rodata_cap;
-    uint32_t        imports_mask;  /* Bitmask of HEF_SDK_* calls used */
+    uint64_t        imports_mask;  /* Bitmask of HEF_SDK_* calls used */
 } hef_hla_prog_t;
 
 /* Program lifecycle & construction */

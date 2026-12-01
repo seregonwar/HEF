@@ -639,7 +639,9 @@ static hef_local_t *hef_cc_add_local(hef_cc_t *cc, const char *name, bool is_uns
 static bool hef_cc_parse_expr(hef_cc_t *cc);
 
 static void hef_cc_emit_hostcall(hef_cc_t *cc, hef_sdk_call_t hid) {
-    cc->prog->imports_mask |= (1U << (uint32_t)hid);
+    if ((uint32_t)hid < 64U) {
+        cc->prog->imports_mask |= (1ULL << (uint32_t)hid);
+    }
     (void)hef_cc_emit(cc, HLA_OP_HOSTCALL, 0U, 0U, 0U, 0U, (int64_t)hid);
 }
 

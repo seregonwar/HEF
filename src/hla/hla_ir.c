@@ -246,7 +246,7 @@ hef_status_t hef_hla_serialize_code(const hef_hla_prog_t *prog,
     pos += 4U;
     hef_write_u32_le(buf + pos, prog->entry_func);
     pos += 4U;
-    hef_write_u32_le(buf + pos, prog->imports_mask);
+    hef_write_u32_le(buf + pos, (uint32_t)(prog->imports_mask & 0xFFFFFFFFULL));
     pos += 4U;
     hef_write_u32_le(buf + pos, flags);
     pos += 4U;

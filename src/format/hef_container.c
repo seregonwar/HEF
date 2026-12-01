@@ -305,9 +305,10 @@ hef_status_t hef_container_encode(const hef_hla_prog_t *prog,
         return st;
     }
 
-    uint8_t imports_buf[8];
-    wr_u32(imports_buf + 0U, prog->imports_mask);
+    uint8_t imports_buf[12];
+    wr_u32(imports_buf + 0U, (uint32_t)(prog->imports_mask & 0xFFFFFFFFULL));
     wr_u32(imports_buf + 4U, 1U); /* HEF SDK ABI v1 */
+    wr_u32(imports_buf + 8U, (uint32_t)(prog->imports_mask >> 32U));
 
     sec_input_t secs[6];
     uint32_t sec_cnt = 0U;
@@ -620,7 +621,9 @@ hef_status_t hef_container_decode(const uint8_t *buf, size_t len,
         hef_container_free(out);
         return hef_err_set(err, HEF_ERR_FORMAT, "HEF imports section truncated");
     }
-    out->prog.imports_mask = rd_u32(sec_imp + 0U);
+    uint64_t imp_lo = (uint64_t)rd_u32(sec_imp + 0U);
+    uint64_t imp_hi = (sec_imp_len >= 12U) ? (uint64_t)rd_u32(sec_imp + 8U) : 0ULL;
+    out->prog.imports_mask = imp_lo | (imp_hi << 32U);
     if (rd_u32(sec_imp + 4U) != 1U) {
         hef_container_free(out);
         return hef_err_set(err, HEF_ERR_FORMAT, "unsupported HEF imports ABI version");

@@ -760,7 +760,9 @@ hef_status_t hef_hla_assemble(const char *src, size_t src_len,
                 goto cleanup;
             }
             inst.imm = (int64_t)hid;
-            out_prog->imports_mask |= (1U << (uint32_t)hid);
+            if ((uint32_t)hid < 64U) {
+                out_prog->imports_mask |= (1ULL << (uint32_t)hid);
+            }
         } else if (hef_streq_ci(op, "vec_splat_f32") && ntoks == 3) {
             inst.opcode = HLA_OP_VEC_SPLAT_F32;
             uint32_t bits = 0U;
