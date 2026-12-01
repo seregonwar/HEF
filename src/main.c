@@ -136,11 +136,8 @@ static int cmd_compile(int argc, char **argv) {
         size_t plen = strlen(in_path);
         bool is_hla = (plen >= 4U && strcmp(in_path + plen - 4U, ".hla") == 0);
         if (is_hla) {
-            st = hef_hla_parse_text((const char *)src_buf, src_len, &prog, &err);
+            st = hef_hla_assemble((const char *)src_buf, src_len, opts.app_id, &prog, &err);
             if (st == HEF_OK) {
-                if (opts.app_id != NULL && opts.app_id[0] != '\0') {
-                    snprintf(prog.app_id, sizeof(prog.app_id), "%s", opts.app_id);
-                }
                 st = hef_hla_lower_to_canonical(&prog, &err);
                 if (st == HEF_OK && opts.enable_opt) {
                     st = hef_hla_optimize(&prog, NULL, &err);

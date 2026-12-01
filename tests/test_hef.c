@@ -479,9 +479,9 @@ static void test_runtime_e2e_cache_parity_and_traps(void) {
     char bin_path[FCI_MAX_PATH];
     if (cold.used_vm) {
         (void)snprintf(bin_rel, sizeof(bin_rel), "hef-meta/%s.json", key_hex);
-    } else if (hef_host_os() == HEF_OS_MACOS) {
+    } else if (hef_host_exe_format() == HEF_EXE_MACHO64) {
         (void)snprintf(bin_rel, sizeof(bin_rel), "bin/%s.macho", key_hex);
-    } else if (hef_host_os() == HEF_OS_WINDOWS) {
+    } else if (hef_host_exe_format() == HEF_EXE_PE64) {
         (void)snprintf(bin_rel, sizeof(bin_rel), "bin/%s.exe", key_hex);
     } else {
         (void)snprintf(bin_rel, sizeof(bin_rel), "bin/%s.elf", key_hex);
@@ -1014,12 +1014,11 @@ static void test_ed25519_hres_kv_and_c_frontend_v020(void) {
     copts.app_id     = "io.seregonwar.hef.test.app1";
 
     hef_hla_prog_t prog1;
-    hef_opt_stats_t ostats;
-    memset(&ostats, 0, sizeof(ostats));
-    HEF_CHECK(hef_compile_c_source(k_v020_src, sizeof(k_v020_src) - 1U, &copts, &prog1, &ostats,
+    uint32_t folded_ops = 0U;
+    HEF_CHECK(hef_compile_c_source(k_v020_src, sizeof(k_v020_src) - 1U, &copts, &prog1, &folded_ops,
                                    &err) == HEF_OK,
               "compile v0.2.0 C source (do/while + switch + SDK v1.2)");
-    HEF_CHECK(ostats.insts_before >= ostats.insts_after, "optimizer reduced or preserved inst count");
+    (void)folded_ops;
 
     /* Pack 2 indexed HRES resources */
     static const uint8_t k_res0[8] = { 'H', 'E', 'F', 'R', 'E', 'S', '0', '1' };
@@ -1364,10 +1363,10 @@ static void test_pe64_wx_and_windows_native(void) {
         "  return 0;\n"
         "}\n";
 
-    hef_c_opts_t copts;
+    hef_compile_opts_t copts;
     memset(&copts, 0, sizeof(copts));
-    copts.app_id   = "pe64-test";
-    copts.optimize = true;
+    copts.app_id     = "pe64-test";
+    copts.enable_opt = true;
 
     hef_hla_prog_t prog;
     hef_err_t err;
