@@ -127,11 +127,11 @@ The backend can translate the same operation into AVX2, AVX-512, NEON, or an equ
 The two modes should not become separate ecosystems. The proposal is to lower Superset operations into a shared canonical representation, while retaining some higher-level primitives when doing so allows the backend to perform better optimizations.
 
 The conceptual path is:
-
+```
 `HLA Classic ─┐`
 `             ├→ Canonical HLA / Optimizer → Native Backend`
 `HLA Superset ┘`
-
+```
 This provides one set of backends, one semantic validation system, and one machine-code generation model.
 
 ### 4.4 Semantics and determinism
