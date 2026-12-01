@@ -1439,7 +1439,7 @@ static void test_pe64_wx_and_windows_native(void) {
 #if defined(_WIN32) && (defined(_M_X64) || defined(__x86_64__))
     /* Live native execution on Windows x64 + warm CAS hit + VM parity */
     char tmpdir[FCI_MAX_PATH];
-    make_temp_dir(tmpdir, sizeof(tmpdir), "pe64");
+    make_temp_dir(tmpdir, "pe64");
     char hef_path[FCI_MAX_PATH];
     char cachedir[FCI_MAX_PATH];
     (void)fci_path_join(hef_path, sizeof(hef_path), tmpdir, "pe64_app.hef");
