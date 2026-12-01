@@ -259,6 +259,155 @@ hef_status_t hef_cache_lookup(const hef_cache_t *cache,
     return HEF_OK;
 }
 
+hef_status_t hef_cache_vm_store(const hef_cache_t *cache,
+                                const fci_digest_t *cache_key,
+                                const fci_digest_t *hef_digest,
+                                const uint8_t *code_bytes, size_t code_len,
+                                uint32_t inst_count,
+                                fci_digest_t *out_code_digest,
+                                hef_err_t *err) {
+    if (cache == NULL || cache_key == NULL || hef_digest == NULL ||
+        code_bytes == NULL || code_len == 0U) {
+        return hef_err_set(err, HEF_ERR_INVAL, "invalid arguments to hef_cache_vm_store");
+    }
+
+    fci_digest_t code_dig;
+    fci_blake3_hash(code_bytes, code_len, &code_dig);
+    if (out_code_digest != NULL) {
+        *out_code_digest = code_dig;
+    }
+
+    char meta_path[FCI_MAX_PATH];
+    char bin_path[FCI_MAX_PATH];
+    cache_paths(cache, cache_key, meta_path, bin_path);
+
+    fci_err_t ferr;
+    memset(&ferr, 0, sizeof(ferr));
+    if (fci_cas_put_blob_mem(&cache->cas, cache_key, code_bytes, code_len, &ferr) != FCI_OK) {
+        return hef_err_set(err, HEF_ERR_IO, "FastCi CAS VM blob store failed: %s", ferr.msg);
+    }
+
+    char key_hex[FCI_BLAKE3_HEX_LEN + 1U];
+    char hef_hex[FCI_BLAKE3_HEX_LEN + 1U];
+    char code_hex[FCI_BLAKE3_HEX_LEN + 1U];
+    fci_digest_to_hex(cache_key, key_hex);
+    fci_digest_to_hex(hef_digest, hef_hex);
+    fci_digest_to_hex(&code_dig, code_hex);
+
+    JsonArena *ja = json_arena_create(NULL, 16U * 1024U);
+    if (ja == NULL) {
+        return hef_err_set(err, HEF_ERR_NOMEM, "OOM creating sJson arena for VM cache meta");
+    }
+    JsonValue *root = json_make_object(ja);
+    (void)json_obj_setz(root, ja, "schema", json_make_stringz(ja, "hef.cache.vm.v1"));
+    (void)json_obj_setz(root, ja, "cache_key", json_make_stringz(ja, key_hex));
+    (void)json_obj_setz(root, ja, "hef_blake3", json_make_stringz(ja, hef_hex));
+    (void)json_obj_setz(root, ja, "native_blake3", json_make_stringz(ja, code_hex));
+    (void)json_obj_setz(root, ja, "code_bytes", json_make_int(ja, (int64_t)code_len));
+    (void)json_obj_setz(root, ja, "translated_insts", json_make_int(ja, (int64_t)inst_count));
+    (void)json_obj_setz(root, ja, "timestamp_ms", json_make_int(ja, fci_wall_time_ms()));
+
+    char  *jtxt = NULL;
+    size_t jlen = 0U;
+    JsonWriteOpts wopts;
+    memset(&wopts, 0, sizeof(wopts));
+    wopts.trailing_nl = true;
+    JsonError jerr = json_write_arena(root, ja, &jtxt, &jlen, &wopts);
+    if (jerr != JSON_OK || jtxt == NULL) {
+        json_arena_destroy(ja);
+        return hef_err_set(err, HEF_ERR_FORMAT, "sJson failed serializing VM cache metadata");
+    }
+
+    if (fci_write_file_atomic(meta_path, jtxt, jlen, 0644U, &ferr) != FCI_OK) {
+        json_arena_destroy(ja);
+        return hef_err_set(err, HEF_ERR_IO, "failed writing VM cache metadata '%s': %s",
+                           meta_path, ferr.msg);
+    }
+    json_arena_destroy(ja);
+    return HEF_OK;
+}
+
+hef_status_t hef_cache_vm_lookup(const hef_cache_t *cache,
+                                 const fci_digest_t *cache_key,
+                                 fci_digest_t *out_code_digest,
+                                 uint32_t *out_code_bytes,
+                                 bool *out_hit,
+                                 hef_err_t *err) {
+    if (cache == NULL || cache_key == NULL || out_hit == NULL) {
+        return hef_err_set(err, HEF_ERR_INVAL, "invalid arguments to hef_cache_vm_lookup");
+    }
+    *out_hit = false;
+
+    char meta_path[FCI_MAX_PATH];
+    char bin_path[FCI_MAX_PATH];
+    cache_paths(cache, cache_key, meta_path, bin_path);
+    if (!fci_file_exists(meta_path)) {
+        return HEF_OK;
+    }
+
+    uint8_t  *mdata = NULL;
+    size_t    mlen  = 0U;
+    fci_err_t ferr;
+    memset(&ferr, 0, sizeof(ferr));
+    if (fci_read_file(meta_path, 256U * 1024U, &mdata, &mlen, &ferr) != FCI_OK) {
+        return hef_err_set(err, HEF_ERR_CACHE_TAMPER, "unreadable VM cache metadata '%s'", meta_path);
+    }
+
+    JsonArena *ja = json_arena_create(NULL, 16U * 1024U);
+    if (ja == NULL) {
+        free(mdata);
+        return hef_err_set(err, HEF_ERR_NOMEM, "OOM creating sJson arena for VM cache lookup");
+    }
+    JsonError jerr = JSON_OK;
+    JsonValue *root = json_parse(ja, (const char *)mdata, mlen, &jerr);
+    free(mdata);
+    if (root == NULL || jerr != JSON_OK || !json_is_object(root)) {
+        json_arena_destroy(ja);
+        return hef_err_set(err, HEF_ERR_CACHE_TAMPER, "corrupt VM cache metadata '%s'", meta_path);
+    }
+
+    JsonValue  *v = NULL;
+    const char *exp_hex = NULL;
+    uint32_t    exp_len = 0U;
+    int64_t     code_b  = 0;
+    if (json_obj_get(root, "native_blake3", &v) != JSON_OK ||
+        json_get_string(v, &exp_hex, &exp_len) != JSON_OK ||
+        exp_len != FCI_BLAKE3_HEX_LEN) {
+        json_arena_destroy(ja);
+        return hef_err_set(err, HEF_ERR_CACHE_TAMPER, "VM cache metadata missing native_blake3");
+    }
+    char hex_buf[FCI_BLAKE3_HEX_LEN + 1U];
+    memcpy(hex_buf, exp_hex, FCI_BLAKE3_HEX_LEN);
+    hex_buf[FCI_BLAKE3_HEX_LEN] = '\0';
+    fci_digest_t expected_dig;
+    if (!fci_digest_from_hex(hex_buf, &expected_dig)) {
+        json_arena_destroy(ja);
+        return hef_err_set(err, HEF_ERR_CACHE_TAMPER, "VM cache metadata invalid native_blake3");
+    }
+    if (json_obj_get(root, "code_bytes", &v) == JSON_OK) (void)json_get_int(v, &code_b);
+    json_arena_destroy(ja);
+
+    uint8_t *blob = NULL;
+    size_t   blen = 0U;
+    bool     bhit = false;
+    if (fci_cas_read_blob(&cache->cas, cache_key, HEF_MAX_CONTAINER_BYTES,
+                          &blob, &blen, &bhit, &ferr) != FCI_OK || !bhit || blob == NULL) {
+        free(blob);
+        return hef_err_set(err, HEF_ERR_CACHE_TAMPER, "cached VM image missing from FastCi CAS");
+    }
+    fci_digest_t actual_dig;
+    fci_blake3_hash(blob, blen, &actual_dig);
+    free(blob);
+    if (!fci_digest_eq(&actual_dig, &expected_dig)) {
+        return hef_err_set(err, HEF_ERR_CACHE_TAMPER, "tampered FastCi CAS VM image detected");
+    }
+
+    if (out_code_digest != NULL) *out_code_digest = expected_dig;
+    if (out_code_bytes != NULL)  *out_code_bytes  = (uint32_t)(code_b > 0 ? code_b : 0);
+    *out_hit = true;
+    return HEF_OK;
+}
+
 hef_status_t hef_cache_stats(const hef_cache_t *cache, fci_cas_stats_t *out, hef_err_t *err) {
     if (cache == NULL || out == NULL) {
         return hef_err_set(err, HEF_ERR_INVAL, "NULL argument to hef_cache_stats");

@@ -634,8 +634,192 @@ static void hef_cc_emit_hostcall(hef_cc_t *cc, hef_sdk_call_t hid) {
     (void)hef_cc_emit(cc, HLA_OP_HOSTCALL, 0U, 0U, 0U, 0U, (int64_t)hid);
 }
 
+static bool hef_cc_parse_n_args(hef_cc_t *cc, int argc) {
+    if (!hef_cc_expect(cc, TOK_LPAREN, "expected '('")) return false;
+    uint32_t slots[6];
+    memset(slots, 0, sizeof(slots));
+    for (int i = 0; i < argc; ++i) {
+        if (i > 0 && !hef_cc_expect(cc, TOK_COMMA, "expected ','")) {
+            for (int k = i - 1; k >= 0; --k) hef_cc_free_temp(cc);
+            return false;
+        }
+        (void)hef_cc_parse_expr(cc);
+        slots[i] = hef_cc_alloc_slot(cc);
+        (void)hef_cc_emit(cc, HLA_OP_STORE64, 0U, 0U, 0U, 0U, (int64_t)slots[i]);
+    }
+    if (!hef_cc_expect(cc, TOK_RPAREN, "expected ')'")) {
+        for (int k = argc - 1; k >= 0; --k) hef_cc_free_temp(cc);
+        return false;
+    }
+    for (int i = 0; i < argc; ++i) {
+        (void)hef_cc_emit(cc, HLA_OP_LOAD64, (uint8_t)i, 0U, 0U, 0U, (int64_t)slots[i]);
+    }
+    for (int k = argc - 1; k >= 0; --k) {
+        hef_cc_free_temp(cc);
+    }
+    return true;
+}
+
 static bool hef_cc_emit_builtin_call(hef_cc_t *cc, const char *name, bool *handled) {
     *handled = false;
+
+    if (strcmp(name, "hef_host_info") == 0) {
+        *handled = true;
+        if (!hef_cc_parse_n_args(cc, 1)) return false;
+        hef_cc_emit_hostcall(cc, HEF_SDK_HOST_INFO);
+        return false;
+    }
+    if (strcmp(name, "hef_ui_open") == 0) {
+        *handled = true;
+        if (!hef_cc_expect(cc, TOK_LPAREN, "expected '('")) return false;
+        if (cc->cur.kind != TOK_STR) {
+            hef_cc_fail(cc, HEF_ERR_PARSE, "hef_ui_open requires a string literal title");
+            return false;
+        }
+        uint32_t ro_off = 0U;
+        uint32_t ro_len = cc->cur.text_len;
+        hef_status_t st = hef_hla_add_rodata(cc->prog, cc->cur.text, ro_len, &ro_off, cc->err);
+        if (st != HEF_OK) { cc->status = st; return false; }
+        hef_cc_advance(cc);
+        if (!hef_cc_expect(cc, TOK_COMMA, "expected ','")) return false;
+        (void)hef_cc_parse_expr(cc);
+        uint32_t sw = hef_cc_alloc_slot(cc);
+        (void)hef_cc_emit(cc, HLA_OP_STORE64, 0U, 0U, 0U, 0U, (int64_t)sw);
+        if (!hef_cc_expect(cc, TOK_COMMA, "expected ','")) { hef_cc_free_temp(cc); return false; }
+        (void)hef_cc_parse_expr(cc);
+        uint32_t sh = hef_cc_alloc_slot(cc);
+        (void)hef_cc_emit(cc, HLA_OP_STORE64, 0U, 0U, 0U, 0U, (int64_t)sh);
+        (void)hef_cc_expect(cc, TOK_RPAREN, "expected ')'");
+        (void)hef_cc_emit(cc, HLA_OP_MOVI, 0U, 0U, 0U, 0U, (int64_t)ro_off);
+        (void)hef_cc_emit(cc, HLA_OP_MOVI, 1U, 0U, 0U, 0U, (int64_t)ro_len);
+        (void)hef_cc_emit(cc, HLA_OP_LOAD64, 2U, 0U, 0U, 0U, (int64_t)sw);
+        (void)hef_cc_emit(cc, HLA_OP_LOAD64, 3U, 0U, 0U, 0U, (int64_t)sh);
+        hef_cc_free_temp(cc);
+        hef_cc_free_temp(cc);
+        hef_cc_emit_hostcall(cc, HEF_SDK_UI_OPEN);
+        return false;
+    }
+    if (strcmp(name, "hef_ui_poll") == 0) {
+        *handled = true;
+        if (!hef_cc_parse_n_args(cc, 0)) return false;
+        hef_cc_emit_hostcall(cc, HEF_SDK_UI_POLL);
+        return false;
+    }
+    if (strcmp(name, "hef_ui_mouse_packed") == 0) {
+        *handled = true;
+        if (!hef_cc_parse_n_args(cc, 0)) return false;
+        hef_cc_emit_hostcall(cc, HEF_SDK_UI_MOUSE);
+        return false;
+    }
+    if (strcmp(name, "hef_ui_clear") == 0) {
+        *handled = true;
+        if (!hef_cc_parse_n_args(cc, 1)) return false;
+        hef_cc_emit_hostcall(cc, HEF_SDK_UI_CLEAR);
+        (void)hef_cc_emit(cc, HLA_OP_MOVI, 0U, 0U, 0U, 0U, 0);
+        return false;
+    }
+    if (strcmp(name, "hef_ui_rect") == 0) {
+        *handled = true;
+        if (!hef_cc_parse_n_args(cc, 6)) return false;
+        hef_cc_emit_hostcall(cc, HEF_SDK_UI_RECT);
+        (void)hef_cc_emit(cc, HLA_OP_MOVI, 0U, 0U, 0U, 0U, 0);
+        return false;
+    }
+    if (strcmp(name, "hef_ui_line") == 0) {
+        *handled = true;
+        if (!hef_cc_parse_n_args(cc, 6)) return false;
+        hef_cc_emit_hostcall(cc, HEF_SDK_UI_LINE);
+        (void)hef_cc_emit(cc, HLA_OP_MOVI, 0U, 0U, 0U, 0U, 0);
+        return false;
+    }
+    if (strcmp(name, "hef_ui_circle") == 0) {
+        *handled = true;
+        if (!hef_cc_parse_n_args(cc, 5)) return false;
+        hef_cc_emit_hostcall(cc, HEF_SDK_UI_CIRCLE);
+        (void)hef_cc_emit(cc, HLA_OP_MOVI, 0U, 0U, 0U, 0U, 0);
+        return false;
+    }
+    if (strcmp(name, "hef_ui_text") == 0) {
+        *handled = true;
+        if (!hef_cc_expect(cc, TOK_LPAREN, "expected '('")) return false;
+        (void)hef_cc_parse_expr(cc);
+        uint32_t sx = hef_cc_alloc_slot(cc);
+        (void)hef_cc_emit(cc, HLA_OP_STORE64, 0U, 0U, 0U, 0U, (int64_t)sx);
+        if (!hef_cc_expect(cc, TOK_COMMA, "expected ','")) { hef_cc_free_temp(cc); return false; }
+        (void)hef_cc_parse_expr(cc);
+        uint32_t sy = hef_cc_alloc_slot(cc);
+        (void)hef_cc_emit(cc, HLA_OP_STORE64, 0U, 0U, 0U, 0U, (int64_t)sy);
+        if (!hef_cc_expect(cc, TOK_COMMA, "expected ','")) {
+            hef_cc_free_temp(cc); hef_cc_free_temp(cc); return false;
+        }
+        if (cc->cur.kind != TOK_STR) {
+            hef_cc_free_temp(cc); hef_cc_free_temp(cc);
+            hef_cc_fail(cc, HEF_ERR_PARSE, "hef_ui_text requires a string literal");
+            return false;
+        }
+        uint32_t ro_off = 0U;
+        uint32_t ro_len = cc->cur.text_len;
+        hef_status_t st = hef_hla_add_rodata(cc->prog, cc->cur.text, ro_len, &ro_off, cc->err);
+        if (st != HEF_OK) {
+            hef_cc_free_temp(cc); hef_cc_free_temp(cc);
+            cc->status = st;
+            return false;
+        }
+        hef_cc_advance(cc);
+        if (!hef_cc_expect(cc, TOK_COMMA, "expected ','")) {
+            hef_cc_free_temp(cc); hef_cc_free_temp(cc); return false;
+        }
+        (void)hef_cc_parse_expr(cc);
+        uint32_t sc = hef_cc_alloc_slot(cc);
+        (void)hef_cc_emit(cc, HLA_OP_STORE64, 0U, 0U, 0U, 0U, (int64_t)sc);
+        if (!hef_cc_expect(cc, TOK_COMMA, "expected ','")) {
+            hef_cc_free_temp(cc); hef_cc_free_temp(cc); hef_cc_free_temp(cc); return false;
+        }
+        (void)hef_cc_parse_expr(cc);
+        uint32_t ss = hef_cc_alloc_slot(cc);
+        (void)hef_cc_emit(cc, HLA_OP_STORE64, 0U, 0U, 0U, 0U, (int64_t)ss);
+        (void)hef_cc_expect(cc, TOK_RPAREN, "expected ')'");
+        (void)hef_cc_emit(cc, HLA_OP_LOAD64, 0U, 0U, 0U, 0U, (int64_t)sx);
+        (void)hef_cc_emit(cc, HLA_OP_LOAD64, 1U, 0U, 0U, 0U, (int64_t)sy);
+        (void)hef_cc_emit(cc, HLA_OP_MOVI,   2U, 0U, 0U, 0U, (int64_t)ro_off);
+        (void)hef_cc_emit(cc, HLA_OP_MOVI,   3U, 0U, 0U, 0U, (int64_t)ro_len);
+        (void)hef_cc_emit(cc, HLA_OP_LOAD64, 4U, 0U, 0U, 0U, (int64_t)sc);
+        (void)hef_cc_emit(cc, HLA_OP_LOAD64, 5U, 0U, 0U, 0U, (int64_t)ss);
+        hef_cc_free_temp(cc);
+        hef_cc_free_temp(cc);
+        hef_cc_free_temp(cc);
+        hef_cc_free_temp(cc);
+        hef_cc_emit_hostcall(cc, HEF_SDK_UI_TEXT);
+        (void)hef_cc_emit(cc, HLA_OP_MOVI, 0U, 0U, 0U, 0U, 0);
+        return false;
+    }
+    if (strcmp(name, "hef_ui_text_i64") == 0) {
+        *handled = true;
+        if (!hef_cc_parse_n_args(cc, 6)) return false;
+        hef_cc_emit_hostcall(cc, HEF_SDK_UI_TEXT_I64);
+        (void)hef_cc_emit(cc, HLA_OP_MOVI, 0U, 0U, 0U, 0U, 0);
+        return false;
+    }
+    if (strcmp(name, "hef_ui_text_host") == 0) {
+        *handled = true;
+        if (!hef_cc_parse_n_args(cc, 5)) return false;
+        hef_cc_emit_hostcall(cc, HEF_SDK_UI_TEXT_HOST);
+        (void)hef_cc_emit(cc, HLA_OP_MOVI, 0U, 0U, 0U, 0U, 0);
+        return false;
+    }
+    if (strcmp(name, "hef_ui_present") == 0) {
+        *handled = true;
+        if (!hef_cc_parse_n_args(cc, 1)) return false;
+        hef_cc_emit_hostcall(cc, HEF_SDK_UI_PRESENT);
+        return false;
+    }
+    if (strcmp(name, "hef_ui_close") == 0) {
+        *handled = true;
+        if (!hef_cc_parse_n_args(cc, 0)) return false;
+        hef_cc_emit_hostcall(cc, HEF_SDK_UI_CLOSE);
+        (void)hef_cc_emit(cc, HLA_OP_MOVI, 0U, 0U, 0U, 0U, 0);
+        return false;
+    }
 
     if (strcmp(name, "hef_print_str") == 0) {
         *handled = true;

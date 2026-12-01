@@ -13,6 +13,7 @@ if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
 endif()
 
 option(HEF_ASM      "Enable architecture-specific Assembly kernels (SaRCAsm-compatible)" ON)
+option(HEF_DESKTOP  "Build native OS desktop window backends and hef-launcher" ON)
 option(HEF_SANITIZE "Enable AddressSanitizer + UndefinedBehaviorSanitizer (native builds)" OFF)
 option(HEF_FUZZ     "Build Clang libFuzzer harnesses under fuzz/" OFF)
 option(HEF_TESTS    "Build HEF unit, differential, container, and runtime test suite" ON)
@@ -109,12 +110,49 @@ set(HEF_LIB_SOURCES
   src/backend/backend_x86_64.c
   src/backend/backend_aarch64.c
   src/runtime/hef_cache.c
+  src/runtime/hef_vm.c
   src/runtime/hef_runtime.c
+  src/desktop/hef_ui_fb.c
+  src/desktop/hef_ui_headless.c
 )
 
-add_library(hef_core STATIC ${HEF_LIB_SOURCES} ${HEF_ASM_SOURCES})
-target_include_directories(hef_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
-target_link_libraries(hef_core PUBLIC fastci_core slz fastci_sjson)
+set(HEF_DESKTOP_SOURCES "")
+set(HEF_DESKTOP_LIBS "")
+set(HEF_DESKTOP_INCLUDES "")
+set(HEF_DESKTOP_DEFS "")
+
+if(HEF_DESKTOP AND NOT HEF_FUZZ AND NOT HEF_IS_FILC)
+  if(WIN32)
+    list(APPEND HEF_DESKTOP_SOURCES src/desktop/hef_ui_win32.c)
+    list(APPEND HEF_DESKTOP_LIBS user32 gdi32 comdlg32 shell32)
+    list(APPEND HEF_DESKTOP_DEFS HEF_HAS_NATIVE_UI=1)
+    message(STATUS "HEF Desktop: Native Win32 GUI backend enabled")
+  elseif(APPLE)
+    enable_language(OBJC)
+    list(APPEND HEF_DESKTOP_SOURCES src/desktop/hef_ui_cocoa.m)
+    list(APPEND HEF_DESKTOP_LIBS "-framework Cocoa")
+    list(APPEND HEF_DESKTOP_DEFS HEF_HAS_NATIVE_UI=1)
+    message(STATUS "HEF Desktop: Native macOS Cocoa GUI backend enabled")
+  else()
+    find_package(X11 QUIET)
+    if(X11_FOUND)
+      list(APPEND HEF_DESKTOP_SOURCES src/desktop/hef_ui_x11.c)
+      list(APPEND HEF_DESKTOP_INCLUDES ${X11_INCLUDE_DIR})
+      list(APPEND HEF_DESKTOP_LIBS ${X11_LIBRARIES})
+      list(APPEND HEF_DESKTOP_DEFS HEF_HAS_X11=1 HEF_HAS_NATIVE_UI=1)
+      message(STATUS "HEF Desktop: Native Linux X11 GUI backend enabled")
+    else()
+      message(STATUS "HEF Desktop: X11 dev headers not found; using headless UI fallback")
+    endif()
+  endif()
+endif()
+
+add_library(hef_core STATIC ${HEF_LIB_SOURCES} ${HEF_DESKTOP_SOURCES} ${HEF_ASM_SOURCES})
+target_include_directories(hef_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include ${HEF_DESKTOP_INCLUDES})
+target_link_libraries(hef_core PUBLIC fastci_core slz fastci_sjson ${HEF_DESKTOP_LIBS})
+if(HEF_DESKTOP_DEFS)
+  target_compile_definitions(hef_core PUBLIC ${HEF_DESKTOP_DEFS})
+endif()
 
 if(HEF_ASM_SOURCES)
   target_compile_definitions(hef_core PUBLIC HEF_USE_ASM=1)
@@ -122,7 +160,7 @@ else()
   target_compile_definitions(hef_core PUBLIC HEF_USE_ASM=0)
 endif()
 
-# Strict compiler hardening flags on all HEF C11 sources
+# Strict compiler hardening flags on all HEF C11 / ObjC sources
 if(MSVC)
   target_compile_options(hef_core PRIVATE
     $<$<COMPILE_LANGUAGE:C>:/W4 /WX /D_CRT_SECURE_NO_WARNINGS /wd4127 /wd4204>
@@ -136,6 +174,11 @@ else()
       -Wformat=2 -Wundef -fno-common
     >
   )
+  if(APPLE AND HEF_DESKTOP AND NOT HEF_FUZZ)
+    target_compile_options(hef_core PRIVATE
+      $<$<COMPILE_LANGUAGE:OBJC>:-fobjc-arc -Wall -Wextra -Werror>
+    )
+  endif()
   if(NOT HEF_IS_FILC)
     target_compile_options(hef_core PRIVATE
       $<$<COMPILE_LANGUAGE:C>:-fstack-protector-strong>
@@ -159,9 +202,50 @@ if(NOT HEF_FUZZ)
   add_executable(hef src/main.c)
   target_link_libraries(hef PRIVATE hef_core)
   if(MSVC)
-    target_compile_options(hef PRIVATE /W4 /WX /D_CRT_SECURE_NO_WARNINGS)
+    target_compile_options(hef PRIVATE /W4 /WX /D_CRT_SECURE_NO_WARNINGS /wd4127 /wd4204)
   else()
     target_compile_options(hef PRIVATE
+      -Wall -Wextra -Werror -Wpedantic -Wshadow -Wconversion -Wsign-conversion
+      -Wstrict-prototypes -Wmissing-prototypes -Wformat=2 -Wundef -fno-common
+    )
+  endif()
+endif()
+
+# ---- HEF Desktop Launcher (`hef-launcher`) ----
+if(HEF_DESKTOP AND NOT HEF_FUZZ)
+  if(WIN32)
+    set(HEF_LAUNCHER_RC "")
+    find_package(Python3 COMPONENTS Interpreter QUIET)
+    if(Python3_FOUND)
+      set(HEF_GEN_ICON_DIR "${CMAKE_CURRENT_BINARY_DIR}/generated-icons")
+      set(HEF_GEN_ICO "${HEF_GEN_ICON_DIR}/hef.ico")
+      set(HEF_GEN_RC  "${HEF_GEN_ICON_DIR}/hef_win32.rc")
+      add_custom_command(
+        OUTPUT "${HEF_GEN_ICO}"
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/scripts/gen_icons.py"
+                --out-dir "${HEF_GEN_ICON_DIR}"
+        DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/scripts/gen_icons.py"
+        COMMENT "Generating HEF Windows icon resource (hef.ico)"
+      )
+      add_custom_target(hef_gen_icons DEPENDS "${HEF_GEN_ICO}")
+      configure_file("${CMAKE_CURRENT_SOURCE_DIR}/assets/hef_win32.rc" "${HEF_GEN_RC}" COPYONLY)
+      set_source_files_properties("${HEF_GEN_RC}" PROPERTIES OBJECT_DEPENDS "${HEF_GEN_ICO}")
+      set(HEF_LAUNCHER_RC "${HEF_GEN_RC}")
+    endif()
+    add_executable(hef-launcher WIN32 src/desktop/hef_launcher.c ${HEF_LAUNCHER_RC})
+    if(TARGET hef_gen_icons)
+      add_dependencies(hef-launcher hef_gen_icons)
+    endif()
+  else()
+    add_executable(hef-launcher src/desktop/hef_launcher.c)
+  endif()
+  target_link_libraries(hef-launcher PRIVATE hef_core)
+  if(MSVC)
+    target_compile_options(hef-launcher PRIVATE
+      $<$<COMPILE_LANGUAGE:C>:/W4 /WX /D_CRT_SECURE_NO_WARNINGS /wd4127 /wd4204>
+    )
+  else()
+    target_compile_options(hef-launcher PRIVATE
       -Wall -Wextra -Werror -Wpedantic -Wshadow -Wconversion -Wsign-conversion
       -Wstrict-prototypes -Wmissing-prototypes -Wformat=2 -Wundef -fno-common
     )
@@ -201,5 +285,8 @@ endif()
 include(GNUInstallDirs)
 if(NOT HEF_FUZZ)
   install(TARGETS hef RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+  if(HEF_DESKTOP)
+    install(TARGETS hef-launcher RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+  endif()
 endif()
 install(DIRECTORY include/hef DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})

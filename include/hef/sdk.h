@@ -146,5 +146,50 @@ static inline void hef_fence(void) {
 #endif
 }
 
+/* HEF SDK ABI v1.1 Portable Host Info & Desktop UI stubs for native C compilation.
+ * Compiled natively via `hef compile`, these lower directly to HEF_SDK_UI_* hostcalls. */
+static inline int64_t hef_host_info(int64_t query_id) {
+    (void)query_id;
+    return 0;
+}
+
+static inline int64_t hef_ui_open(const char *title, int64_t w, int64_t h) {
+    (void)title; (void)w; (void)h;
+    return 0;
+}
+
+static inline int64_t hef_ui_poll(void) { return 0; }
+static inline int64_t hef_ui_mouse_packed(void) { return 0; }
+static inline void    hef_ui_clear(int64_t rgb) { (void)rgb; }
+static inline void    hef_ui_rect(int64_t x, int64_t y, int64_t w, int64_t h,
+                                  int64_t rgb, int64_t style) {
+    (void)x; (void)y; (void)w; (void)h; (void)rgb; (void)style;
+}
+static inline void    hef_ui_line(int64_t x0, int64_t y0, int64_t x1, int64_t y1,
+                                  int64_t rgb, int64_t thickness) {
+    (void)x0; (void)y0; (void)x1; (void)y1; (void)rgb; (void)thickness;
+}
+static inline void    hef_ui_circle(int64_t cx, int64_t cy, int64_t radius,
+                                    int64_t rgb, int64_t filled) {
+    (void)cx; (void)cy; (void)radius; (void)rgb; (void)filled;
+}
+static inline void    hef_ui_text(int64_t x, int64_t y, const char *s,
+                                  int64_t rgb, int64_t scale) {
+    (void)x; (void)y; (void)s; (void)rgb; (void)scale;
+}
+static inline void    hef_ui_text_i64(int64_t x, int64_t y, int64_t val,
+                                      int64_t rgb, int64_t scale, int64_t base) {
+    (void)x; (void)y; (void)val; (void)rgb; (void)scale; (void)base;
+}
+static inline void    hef_ui_text_host(int64_t x, int64_t y, int64_t field_id,
+                                       int64_t rgb, int64_t scale) {
+    (void)x; (void)y; (void)field_id; (void)rgb; (void)scale;
+}
+static inline int64_t hef_ui_present(int64_t target_fps) {
+    (void)target_fps;
+    return 16667;
+}
+static inline void    hef_ui_close(void) {}
+
 #endif /* !__HEF_COMPILER__ */
 #endif /* HEF_SDK_H */

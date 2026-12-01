@@ -561,10 +561,7 @@ hef_status_t hef_container_write_file(const char *path,
     uint8_t *res_buf = NULL;
     size_t   res_len = 0U;
     if (resource_dir_or_file != NULL && resource_dir_or_file[0] != '\0') {
-        const char *tmp_root = fci_getenv("TMPDIR");
-        if (tmp_root == NULL || tmp_root[0] == '\0') {
-            tmp_root = "/tmp";
-        }
+        const char *tmp_root = hef_temp_dir();
         char tmp_slz[FCI_MAX_PATH];
         snprintf(tmp_slz, sizeof(tmp_slz), "%s/hef-res-%llu.slz",
                  tmp_root, (unsigned long long)fci_now_ns());

@@ -2,6 +2,7 @@
  * Copyright (c) 2026 Seregon. SPDX-License-Identifier: GPL-3.0-only
  */
 #include "hef/runtime.h"
+#include "hef/vm.h"
 
 #include "fastci/cpu.h"
 #include "fastci/hash.h"
@@ -103,7 +104,17 @@ hef_status_t hef_runtime_run_file(const char *path,
     }
     res->load_verify_ns = fci_now_ns() - t_load_start;
 
-    /* 3. Compute deterministic composite cache key (Section 7.1) */
+    /* 3. Choose execution path:
+     *    - Linux CLI .hef (no HEF_CAP_UI, !force_vm): W^X static Linux ELF64 backend + FastCi CAS
+     *    - GUI .hef (all OSes), Windows/macOS CLI .hef, or force_vm: Canonical HLA VM + FastCi CAS */
+    bool has_ui = (cont.fpm.mandatory_caps & HEF_CAP_UI) != 0U;
+    bool use_vm = has_ui || eff.force_vm;
+#if !defined(__linux__)
+    use_vm = true;
+#endif
+    res->used_vm = use_vm;
+
+    /* Compute deterministic composite cache key (Section 7.1) */
     uint64_t hw_feats = hef_detect_hw_features(host_isa, eff.profile);
     hef_cache_key_inputs_t kin;
     memset(&kin, 0, sizeof(kin));
@@ -111,13 +122,116 @@ hef_status_t hef_runtime_run_file(const char *path,
     kin.hla_major        = cont.format_major;
     kin.hla_minor        = cont.format_minor;
     kin.compiler_version = "hef/" HEF_VERSION_STRING;
-    kin.backend_version  = hef_backend_version_str(host_isa);
+    kin.backend_version  = use_vm ? "hef-vm-v1" : hef_backend_version_str(host_isa);
     kin.target_isa       = host_isa;
     kin.cpu_features     = hw_feats;
     kin.os_abi           = fci_os_host_name();
     kin.runtime_abi      = HEF_RUNTIME_ABI_STRING;
     kin.profile          = eff.profile;
     hef_cache_compute_key(&kin, &res->cache_key);
+
+    if (use_vm) {
+        hef_cache_t vm_cache;
+        bool vm_cache_opened = false;
+
+        if (!eff.disable_cache) {
+            uint64_t t_lk = fci_now_ns();
+            st = hef_cache_open(&vm_cache, eff.cache_dir, err);
+            if (st != HEF_OK) {
+                hef_container_free(&cont);
+                return st;
+            }
+            vm_cache_opened = true;
+
+            bool hit = false;
+            hef_err_t lk_err;
+            memset(&lk_err, 0, sizeof(lk_err));
+            st = hef_cache_vm_lookup(&vm_cache, &res->cache_key,
+                                     &res->native_digest,
+                                     &res->native_code_bytes,
+                                     &hit, &lk_err);
+            res->cache_lookup_ns = fci_now_ns() - t_lk;
+
+            if (st == HEF_ERR_CACHE_TAMPER) {
+                if (eff.strict_cache) {
+                    hef_container_free(&cont);
+                    if (err != NULL) *err = lk_err;
+                    return HEF_ERR_CACHE_TAMPER;
+                }
+                res->cache_healed = true;
+                hit = false;
+            } else if (st != HEF_OK) {
+                hef_container_free(&cont);
+                if (err != NULL) *err = lk_err;
+                return st;
+            }
+
+            if (hit) {
+                res->cache_hit        = true;
+                res->translated_insts = 0U;
+                res->translate_ns     = 0ULL;
+            }
+        }
+
+        if (!res->cache_hit) {
+            uint64_t t_tr = fci_now_ns();
+            uint8_t *cbuf = NULL;
+            size_t   clen = 0U;
+            st = hef_hla_serialize_code(&cont.prog, &cbuf, &clen, err);
+            res->translate_ns = fci_now_ns() - t_tr;
+            if (st != HEF_OK) {
+                hef_container_free(&cont);
+                return st;
+            }
+            res->translated_insts  = cont.fpm.total_insts;
+            res->native_code_bytes = (uint32_t)clen;
+
+            if (vm_cache_opened) {
+                st = hef_cache_vm_store(&vm_cache, &res->cache_key, &res->hef_digest,
+                                        cbuf, clen, cont.fpm.total_insts,
+                                        &res->native_digest, err);
+                free(cbuf);
+                if (st != HEF_OK) {
+                    hef_container_free(&cont);
+                    return st;
+                }
+            } else {
+                fci_blake3_hash(cbuf, clen, &res->native_digest);
+                free(cbuf);
+            }
+        }
+
+        hef_vm_opts_t vopts;
+        memset(&vopts, 0, sizeof(vopts));
+        vopts.capture_output  = eff.capture_output;
+        vopts.timeout_ms      = has_ui ? (opts != NULL ? opts->timeout_ms : 0ULL) : eff.timeout_ms;
+        vopts.headless_frames = eff.headless_frames;
+        vopts.ui_backend      = eff.ui_backend;
+        hef_ui_fill_host_meta(&vopts.host_meta, cont.app_id, &res->hef_digest, res->cache_hit);
+
+        hef_vm_result_t vres;
+        uint64_t t_ex = fci_now_ns();
+        st = hef_vm_execute(&cont.prog, &vopts, &vres, err);
+        res->exec_ns  = fci_now_ns() - t_ex;
+        res->total_ns = fci_now_ns() - t_total_start;
+        hef_container_free(&cont);
+
+        if (st != HEF_OK) {
+            hef_vm_result_free(&vres);
+            return st;
+        }
+
+        res->exit_code           = vres.exit_code;
+        res->ui_used             = vres.ui_used;
+        res->ui_frames_rendered  = vres.frames_rendered;
+        res->ui_non_black_pixels = vres.non_black_pixels;
+        res->ui_frame_digest     = vres.last_frame_hash;
+        res->stdout_buf          = vres.stdout_buf;
+        res->stdout_len          = vres.stdout_len;
+        vres.stdout_buf          = NULL;
+        hef_vm_result_free(&vres);
+        return HEF_OK;
+    }
 
     char exec_path[FCI_MAX_PATH];
     exec_path[0] = '\0';
@@ -207,8 +321,7 @@ hef_status_t hef_runtime_run_file(const char *path,
                 return st;
             }
         } else {
-            const char *tmp_root = fci_getenv("TMPDIR");
-            if (tmp_root == NULL || tmp_root[0] == '\0') tmp_root = "/tmp";
+            const char *tmp_root = hef_temp_dir();
             snprintf(exec_path, sizeof(exec_path), "%s/hef-exec-%llu.elf",
                      tmp_root, (unsigned long long)fci_now_ns());
             if (fci_write_file_atomic(exec_path, art.elf_bytes, art.elf_len, 0700U, &ferr) != FCI_OK) {
@@ -302,6 +415,18 @@ hef_status_t hef_run_result_to_json(const hef_run_result_t *res,
     (void)json_obj_setz(root, ja, "hef_version", json_make_stringz(ja, HEF_VERSION_STRING));
     (void)json_obj_setz(root, ja, "filc_runtime", json_make_bool(ja, HEF_IS_FILC != 0));
     (void)json_obj_setz(root, ja, "host_isa", json_make_stringz(ja, hef_isa_name(res->host_isa)));
+    (void)json_obj_setz(root, ja, "execution_mode",
+                        json_make_stringz(ja, res->used_vm ? "canonical-vm" : "native-elf64"));
+    (void)json_obj_setz(root, ja, "ui_used", json_make_bool(ja, res->ui_used));
+    (void)json_obj_setz(root, ja, "ui_frames_rendered",
+                        json_make_int(ja, (int64_t)res->ui_frames_rendered));
+    (void)json_obj_setz(root, ja, "ui_non_black_pixels",
+                        json_make_int(ja, (int64_t)res->ui_non_black_pixels));
+    if (res->ui_used) {
+        char fhex[FCI_BLAKE3_HEX_LEN + 1U];
+        fci_digest_to_hex(&res->ui_frame_digest, fhex);
+        (void)json_obj_setz(root, ja, "ui_frame_blake3", json_make_stringz(ja, fhex));
+    }
     (void)json_obj_setz(root, ja, "cache_hit", json_make_bool(ja, res->cache_hit));
     (void)json_obj_setz(root, ja, "cache_healed", json_make_bool(ja, res->cache_healed));
     (void)json_obj_setz(root, ja, "exit_code", json_make_int(ja, (int64_t)res->exit_code));

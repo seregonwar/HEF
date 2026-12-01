@@ -200,6 +200,10 @@ hef_status_t hef_fpm_build(const hef_hla_prog_t *prog, hef_fpm_t *out, hef_err_t
             if (op == HLA_OP_HOSTCALL) {
                 ff->cap_mask |= HEF_CAP_HOSTCALL;
                 out->mandatory_caps |= HEF_CAP_HOSTCALL;
+                if (hef_sdk_call_is_ui(in->imm)) {
+                    ff->cap_mask |= HEF_CAP_UI;
+                    out->mandatory_caps |= HEF_CAP_UI;
+                }
             }
 
             if (op == HLA_OP_CALL) {

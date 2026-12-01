@@ -16,10 +16,7 @@
 static uint64_t g_self_tmp_seq = 0ULL;
 
 static void make_tmp_dir_path(char out[FCI_MAX_PATH], const char *tag) {
-    const char *tmp_root = fci_getenv("TMPDIR");
-    if (tmp_root == NULL || tmp_root[0] == '\0') {
-        tmp_root = "/tmp";
-    }
+    const char *tmp_root = hef_temp_dir();
     uint64_t seq = ++g_self_tmp_seq;
     snprintf(out, FCI_MAX_PATH, "%s/hef-%s-%llu-%llu",
              tmp_root, tag, (unsigned long long)fci_now_ns(), (unsigned long long)seq);

@@ -172,8 +172,47 @@ static int32_t hef_parse_sdk_name(const char *tok) {
     if (hef_streq_ci(tok, "mem_size")) {
         return (int32_t)HEF_SDK_MEM_SIZE;
     }
+    if (hef_streq_ci(tok, "host_info")) {
+        return (int32_t)HEF_SDK_HOST_INFO;
+    }
+    if (hef_streq_ci(tok, "ui_open")) {
+        return (int32_t)HEF_SDK_UI_OPEN;
+    }
+    if (hef_streq_ci(tok, "ui_poll")) {
+        return (int32_t)HEF_SDK_UI_POLL;
+    }
+    if (hef_streq_ci(tok, "ui_mouse")) {
+        return (int32_t)HEF_SDK_UI_MOUSE;
+    }
+    if (hef_streq_ci(tok, "ui_clear")) {
+        return (int32_t)HEF_SDK_UI_CLEAR;
+    }
+    if (hef_streq_ci(tok, "ui_rect")) {
+        return (int32_t)HEF_SDK_UI_RECT;
+    }
+    if (hef_streq_ci(tok, "ui_line")) {
+        return (int32_t)HEF_SDK_UI_LINE;
+    }
+    if (hef_streq_ci(tok, "ui_circle")) {
+        return (int32_t)HEF_SDK_UI_CIRCLE;
+    }
+    if (hef_streq_ci(tok, "ui_text")) {
+        return (int32_t)HEF_SDK_UI_TEXT;
+    }
+    if (hef_streq_ci(tok, "ui_text_i64")) {
+        return (int32_t)HEF_SDK_UI_TEXT_I64;
+    }
+    if (hef_streq_ci(tok, "ui_text_host")) {
+        return (int32_t)HEF_SDK_UI_TEXT_HOST;
+    }
+    if (hef_streq_ci(tok, "ui_present")) {
+        return (int32_t)HEF_SDK_UI_PRESENT;
+    }
+    if (hef_streq_ci(tok, "ui_close")) {
+        return (int32_t)HEF_SDK_UI_CLOSE;
+    }
     int64_t id = 0;
-    if (hef_parse_i64(tok, &id) && id >= 1 && id <= 7) {
+    if (hef_parse_i64(tok, &id) && hef_sdk_call_is_valid(id)) {
         return (int32_t)id;
     }
     return -1;

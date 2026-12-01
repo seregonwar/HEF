@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mime-info xmlns="http://www.freedesktop.org/standards/shared-mime-info">
+  <mime-type type="application/x-hef-executable">
+    <comment>HEF Portable Executable</comment>
+    <generic-icon name="application-x-hef-executable"/>
+    <icon name="application-x-hef-executable"/>
+    <magic priority="70">
+      <match value="HEF\0" type="string" offset="0"/>
+    </magic>
+    <glob pattern="*.hef" weight="60"/>
+  </mime-type>
+  <mime-type type="application/x-hef-self">
+    <comment>HEF Self-Wrapped Executable</comment>
+    <generic-icon name="application-x-hef-self"/>
+    <icon name="application-x-hef-self"/>
+    <glob pattern="*.self" weight="60"/>
+  </mime-type>
+</mime-info>

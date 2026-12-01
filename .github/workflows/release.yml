@@ -1,0 +1,318 @@
+name: HEF Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v0.1.0)"
+        required: true
+        default: "v0.1.0"
+
+permissions:
+  contents: write
+
+env:
+  FILC_VERSION: "0.687"
+
+jobs:
+  build-portable-sample:
+    name: Compile Universal hef-showcase.hef (Once for All OSes)
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.ver.outputs.version }}
+      tag: ${{ steps.ver.outputs.tag }}
+    steps:
+      - name: Resolve release version
+        id: ver
+        run: |
+          TAG="${{ github.event.inputs.tag || github.ref_name }}"
+          VER="${TAG#v}"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${VER}" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout repository (SHA-256 Git)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          git init --object-format=sha256 .
+          git remote add origin "https://x-access-token:${GH_TOKEN}@github.com/${{ github.repository }}.git"
+          git fetch --depth=1 origin "${{ github.sha }}" || git fetch --depth=1 origin "${{ github.ref }}"
+          git checkout --detach FETCH_HEAD
+          git remote set-url origin "https://github.com/${{ github.repository }}.git"
+
+      - name: Build HEF compiler (Release)
+        run: |
+          set -euo pipefail
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DHEF_ASM=ON -DHEF_TESTS=OFF -DHEF_DESKTOP=OFF
+          cmake --build build -j "$(nproc)"
+
+      - name: Compile universal hef-showcase.hef & hef-showcase.self
+        run: |
+          set -euo pipefail
+          mkdir -p portable-out
+          ./build/hef compile examples/hef_showcase.c \
+            -o portable-out/hef-showcase.hef \
+            --app-id io.seregonwar.hef.showcase
+          ./build/hef wrap portable-out/hef-showcase.hef \
+            -o portable-out/hef-showcase.self \
+            --policy desktop-sandbox
+          ./build/hef verify portable-out/hef-showcase.hef
+          ./build/hef verify portable-out/hef-showcase.self
+          ./build/hef inspect portable-out/hef-showcase.hef
+          ./build/hef run portable-out/hef-showcase.hef \
+            --headless-frames 5 \
+            --report portable-out/showcase_ref.json > portable-out/showcase_bench.out
+          grep -q "HEF_SHOWCASE_BENCH" portable-out/showcase_bench.out
+          grep -Eq '"ui_used"[[:space:]]*:[[:space:]]*true' portable-out/showcase_ref.json
+
+      - name: Upload universal portable sample
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-portable-sample
+          path: |
+            portable-out/hef-showcase.hef
+            portable-out/hef-showcase.self
+            portable-out/showcase_bench.out
+
+  package-linux:
+    name: Package Linux Desktop Installers (${{ matrix.deb_arch }})
+    needs: build-portable-sample
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - deb_arch: amd64
+            runner: ubuntu-24.04
+          - deb_arch: arm64
+            runner: ubuntu-24.04-arm
+    steps:
+      - name: Checkout repository (SHA-256 Git)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          git init --object-format=sha256 .
+          git remote add origin "https://x-access-token:${GH_TOKEN}@github.com/${{ github.repository }}.git"
+          git fetch --depth=1 origin "${{ github.sha }}" || git fetch --depth=1 origin "${{ github.ref }}"
+          git checkout --detach FETCH_HEAD
+          git remote set-url origin "https://github.com/${{ github.repository }}.git"
+
+      - name: Install X11 dev headers
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq libx11-dev
+
+      - name: Build HEF + Native X11 Launcher
+        run: |
+          set -euo pipefail
+          cmake -S . -B build-linux -DCMAKE_BUILD_TYPE=Release -DHEF_ASM=ON -DHEF_DESKTOP=ON -DHEF_TESTS=ON
+          cmake --build build-linux -j "$(nproc)"
+          ctest --test-dir build-linux --output-on-failure
+
+      - name: Download universal hef-showcase.hef
+        uses: actions/download-artifact@v4
+        with:
+          name: release-portable-sample
+          path: sample
+
+      - name: Verify showcase & package .deb + universal .sh installers
+        run: |
+          set -euo pipefail
+          ./build-linux/hef run sample/hef-showcase.hef --headless-frames 5 > linux_bench.out
+          diff -u sample/showcase_bench.out linux_bench.out
+          ./build-linux/hef-launcher --headless-frames 3 sample/hef-showcase.hef
+          bash installer/linux/build_linux_installers.sh \
+            "${{ needs.build-portable-sample.outputs.version }}" \
+            "${{ matrix.deb_arch }}" \
+            build-linux \
+            sample/hef-showcase.hef \
+            dist-linux
+
+      - name: Upload Linux release assets
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-linux-${{ matrix.deb_arch }}
+          path: dist-linux/*
+
+  package-macos:
+    name: Package macOS ARM64 Installers (.pkg + .dmg)
+    needs: build-portable-sample
+    runs-on: macos-15
+    steps:
+      - name: Checkout repository (SHA-256 Git)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          git init --object-format=sha256 .
+          git remote add origin "https://x-access-token:${GH_TOKEN}@github.com/${{ github.repository }}.git"
+          git fetch --depth=1 origin "${{ github.sha }}" || git fetch --depth=1 origin "${{ github.ref }}"
+          git checkout --detach FETCH_HEAD
+          git remote set-url origin "https://github.com/${{ github.repository }}.git"
+
+      - name: Build HEF + Native Cocoa Launcher
+        run: |
+          set -euo pipefail
+          cmake -S . -B build-macos -DCMAKE_BUILD_TYPE=Release -DHEF_DESKTOP=ON -DHEF_TESTS=ON
+          cmake --build build-macos -j "$(sysctl -n hw.ncpu)"
+          ctest --test-dir build-macos --output-on-failure
+
+      - name: Download universal hef-showcase.hef
+        uses: actions/download-artifact@v4
+        with:
+          name: release-portable-sample
+          path: sample
+
+      - name: Verify showcase parity & build .pkg + .dmg installers
+        run: |
+          set -euo pipefail
+          ./build-macos/hef run sample/hef-showcase.hef --headless-frames 5 > macos_bench.out
+          diff -u sample/showcase_bench.out macos_bench.out
+          ./build-macos/hef-launcher --headless-frames 3 sample/hef-showcase.hef
+          bash installer/macos/build_macos_installer.sh \
+            "${{ needs.build-portable-sample.outputs.version }}" \
+            arm64 \
+            build-macos \
+            sample/hef-showcase.hef \
+            dist-macos
+
+      - name: Upload macOS release assets
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-macos-arm64
+          path: dist-macos/*
+
+  package-windows:
+    name: Package Windows x64 Setup Installer (NSIS .exe)
+    needs: build-portable-sample
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository (SHA-256 Git)
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          git init --object-format=sha256 .
+          git remote add origin "https://x-access-token:$($env:GH_TOKEN)@github.com/${{ github.repository }}.git"
+          git fetch --depth=1 origin "${{ github.sha }}"
+          if ($LASTEXITCODE -ne 0) { git fetch --depth=1 origin "${{ github.ref }}" }
+          git checkout --detach FETCH_HEAD
+          git remote set-url origin "https://github.com/${{ github.repository }}.git"
+
+      - name: Build HEF + Native Win32 Launcher (MSVC Release)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          cmake -S . -B build-win -A x64 -DHEF_DESKTOP=ON -DHEF_TESTS=ON
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cmake --build build-win --config Release --parallel
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          ctest --test-dir build-win -C Release --output-on-failure
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Download universal hef-showcase.hef
+        uses: actions/download-artifact@v4
+        with:
+          name: release-portable-sample
+          path: sample
+
+      - name: Verify showcase parity & build Windows NSIS Setup
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $ver = "${{ needs.build-portable-sample.outputs.version }}"
+          .\build-win\Release\hef.exe run sample\hef-showcase.hef --headless-frames 5 | Out-File -Encoding ascii win_bench.out
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $refTxt = (Get-Content -Raw sample\showcase_bench.out).Replace("`r`n", "`n").Trim()
+          $winTxt = (Get-Content -Raw win_bench.out).Replace("`r`n", "`n").Trim()
+          if ($refTxt -ne $winTxt) {
+            Write-Error "Cross-OS benchmark mismatch on Windows!"
+            exit 1
+          }
+          $p = Start-Process -FilePath ".\build-win\Release\hef-launcher.exe" -ArgumentList @("--headless-frames", "3", "sample\hef-showcase.hef") -Wait -PassThru
+          if ($p.ExitCode -ne 0) { exit $p.ExitCode }
+
+          New-Item -ItemType Directory -Force -Path stage-win, dist-win | Out-Null
+          python scripts/gen_icons.py --out-dir stage-win
+          Copy-Item build-win\Release\hef-launcher.exe stage-win\hef-launcher.exe
+          Copy-Item build-win\Release\hef.exe stage-win\hef.exe
+          Copy-Item sample\hef-showcase.hef stage-win\hef-showcase.hef
+
+          $makensis = (Get-Command makensis -ErrorAction SilentlyContinue).Source
+          if (-not $makensis) { $makensis = "C:\Program Files (x86)\NSIS\makensis.exe" }
+          & $makensis "/DHEF_VERSION=$ver" "/DHEF_STAGE_DIR=$PWD\stage-win" "/DHEF_OUT_FILE=$PWD\dist-win\HEF-Desktop-$ver-windows-x64-setup.exe" installer\windows\hef-desktop.nsi
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Upload Windows release assets
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-windows-x64
+          path: dist-win/*
+
+  publish-release:
+    name: Publish GitHub Release + SHA256SUMS
+    needs: [build-portable-sample, package-linux, package-macos, package-windows]
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Download all release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-bundle
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt & release notes
+        env:
+          TAG: ${{ needs.build-portable-sample.outputs.tag }}
+          VER: ${{ needs.build-portable-sample.outputs.version }}
+        run: |
+          set -euo pipefail
+          rm -f release-bundle/showcase_bench.out
+          cd release-bundle
+          sha256sum * > SHA256SUMS.txt
+          ls -lh
+          cat SHA256SUMS.txt
+
+          cat > ../RELEASE_NOTES.md <<EOF
+          # HEF ${TAG} - Cross-Platform Desktop Runtime & Portable GUI Showcase
+
+          One compiled executable (**\`hef-showcase.hef\`**) that runs identically on **Windows**, **macOS**, and **Linux** via double-click — no recompilation, no terminal required.
+
+          ## Quick Start (Double-Click Experience)
+
+          1. **Install the HEF Desktop Runtime** for your OS:
+             - **Windows (x64)**: Run \`HEF-Desktop-${VER}-windows-x64-setup.exe\` (per-user install, no admin required). Registers \`.hef\` / \`.self\` Explorer icons, double-click execution, right-click *Inspect HEF Container*, and places \`hef-showcase.hef\` on your Desktop.
+             - **macOS (Apple Silicon ARM64)**: Open \`HEF-Desktop-${VER}-macos-arm64.pkg\` (or drag \`HEF Runner.app\` from \`HEF-Desktop-${VER}-macos-arm64.dmg\` to Applications). Registers \`.hef\` / \`.self\` Finder icons & LaunchServices double-click launch.
+             - **Linux (Ubuntu/Debian)**: \`sudo apt install ./hef-desktop_${VER}_amd64.deb\` (or \`arm64.deb\`).
+             - **Linux (Any Distro, Rootless)**: \`bash hef-desktop-${VER}-linux-amd64.sh\` (or \`arm64.sh\`).
+          2. **Double-click \`hef-showcase.hef\`** (same single binary on all three operating systems!) to launch the interactive native GUI window featuring:
+             - 3 real-time interactive visual modes (**Plasma Wave**, **Gravity Orbits**, **Live Julia Fractal**)
+             - Live host telemetry (**OS / ISA**, **CPU cores**, **FastCi CAS warm/cold status**, **BLAKE3 container digest**)
+             - Deterministic **Canonical HLA + 4-wide IEEE-754 SIMD** benchmark proving bit-exact cross-OS parity.
+
+          ## Artifacts & Integrity
+
+          All release binaries and the universal \`hef-showcase.hef\` / \`hef-showcase.self\` containers are verified in \`SHA256SUMS.txt\`.
+          EOF
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.build-portable-sample.outputs.tag }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          if gh release view "${TAG}" --repo "${REPO}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" release-bundle/* --repo "${REPO}" --clobber
+            gh release edit "${TAG}" --repo "${REPO}" --notes-file RELEASE_NOTES.md
+          else
+            gh release create "${TAG}" release-bundle/* \
+              --repo "${REPO}" \
+              --title "HEF ${TAG} - Desktop Runtime & Portable GUI Sample" \
+              --notes-file RELEASE_NOTES.md
+          fi

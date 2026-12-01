@@ -85,16 +85,40 @@ typedef enum {
     HLA_OP_SUPER_MEM_ZERO   = 0xA5  /* zero imm bytes (multiple of 8) at scratch[rSrc1] */
 } hef_hla_op_t;
 
-/* Stable HEF SDK ABI v1 Hostcall Identifiers */
+/* Stable HEF SDK ABI v1/v1.1 Hostcall Identifiers */
 typedef enum {
-    HEF_SDK_WRITE      = 1, /* r0 = rodata_ptr, r1 = len -> writes stdout */
-    HEF_SDK_PRINT_I64  = 2, /* r0 = int64_t -> writes signed decimal + '\n' */
-    HEF_SDK_PRINT_U64  = 3, /* r0 = uint64_t -> writes unsigned decimal + '\n' */
-    HEF_SDK_PRINT_STR  = 4, /* r0 = rodata_off, r1 = len -> writes rodata bytes */
-    HEF_SDK_CLOCK_NS   = 5, /* -> r0 = monotonic clock nanoseconds */
-    HEF_SDK_EXIT       = 6, /* r0 = exit code -> terminates process */
-    HEF_SDK_MEM_SIZE   = 7  /* -> r0 = HEF_SCRATCH_MEM_BYTES */
+    HEF_SDK_WRITE        = 1,  /* r0 = rodata_ptr, r1 = len -> writes stdout */
+    HEF_SDK_PRINT_I64    = 2,  /* r0 = int64_t -> writes signed decimal + '\n' */
+    HEF_SDK_PRINT_U64    = 3,  /* r0 = uint64_t -> writes unsigned decimal + '\n' */
+    HEF_SDK_PRINT_STR    = 4,  /* r0 = rodata_off, r1 = len -> writes rodata bytes */
+    HEF_SDK_CLOCK_NS     = 5,  /* -> r0 = monotonic clock nanoseconds */
+    HEF_SDK_EXIT         = 6,  /* r0 = exit code -> terminates process */
+    HEF_SDK_MEM_SIZE     = 7,  /* -> r0 = HEF_SCRATCH_MEM_BYTES */
+
+    /* Portable Host Info & Desktop UI Capability Hostcalls (16..28) */
+    HEF_SDK_HOST_INFO    = 16, /* r0 = query_id (0=os, 1=isa, 2=cache_hit, 3=cpus) -> r0 */
+    HEF_SDK_UI_OPEN      = 17, /* r0 = title_off, r1 = title_len, r2 = w, r3 = h -> r0 */
+    HEF_SDK_UI_POLL      = 18, /* -> r0 = bit0:open|bit1:down|bit2:click|bits3..10:key */
+    HEF_SDK_UI_MOUSE     = 19, /* -> r0 = (u32)x | ((u64)(u32)y << 32) */
+    HEF_SDK_UI_CLEAR     = 20, /* r0 = 0x00RRGGBB */
+    HEF_SDK_UI_RECT      = 21, /* r0..r5 = x, y, w, h, rgb, style */
+    HEF_SDK_UI_LINE      = 22, /* r0..r5 = x0, y0, x1, y1, rgb, thickness */
+    HEF_SDK_UI_CIRCLE    = 23, /* r0..r4 = cx, cy, radius, rgb, filled */
+    HEF_SDK_UI_TEXT      = 24, /* r0..r5 = x, y, rodata_off, len, rgb, scale */
+    HEF_SDK_UI_TEXT_I64  = 25, /* r0..r5 = x, y, val, rgb, scale, base (10|16) */
+    HEF_SDK_UI_TEXT_HOST = 26, /* r0..r4 = x, y, field_id, rgb, scale */
+    HEF_SDK_UI_PRESENT   = 27, /* r0 = target_fps -> r0 = dt_us */
+    HEF_SDK_UI_CLOSE     = 28  /* close active window */
 } hef_sdk_call_t;
+
+static inline bool hef_sdk_call_is_valid(int64_t id) {
+    return (id >= (int64_t)HEF_SDK_WRITE && id <= (int64_t)HEF_SDK_MEM_SIZE) ||
+           (id >= (int64_t)HEF_SDK_HOST_INFO && id <= (int64_t)HEF_SDK_UI_CLOSE);
+}
+
+static inline bool hef_sdk_call_is_ui(int64_t id) {
+    return id >= (int64_t)HEF_SDK_UI_OPEN && id <= (int64_t)HEF_SDK_UI_CLOSE;
+}
 
 /* Instruction flags */
 #define HEF_OPF_NONE     0x00U

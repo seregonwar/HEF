@@ -45,10 +45,7 @@ static uint32_t g_tests_failed = 0U;
 
 static void make_temp_dir(char out[FCI_MAX_PATH], const char *tag) {
     static uint64_t seq = 1U;
-    const char *tmp = fci_getenv("TMPDIR");
-    if (tmp == NULL || tmp[0] == '\0') {
-        tmp = "/tmp";
-    }
+    const char *tmp = hef_temp_dir();
     (void)snprintf(out, FCI_MAX_PATH, "%s/hef-test-%s-%llu-%llu",
                    tmp, tag, (unsigned long long)fci_now_ns(), (unsigned long long)(seq++));
     (void)fci_mkdir_p(out, NULL);
@@ -474,22 +471,27 @@ static void test_runtime_e2e_cache_parity_and_traps(void) {
               "warm hit stdout must be byte-identical to cold run");
     HEF_CHECK(fci_digest_eq(&cold.cache_key, &warm.cache_key), "cache key must match");
 
-    /* 5B. Cache tamper detection: corrupt cached binary under <cache>/bin/<key>.elf */
+    /* 5B. Cache tamper detection: corrupt cached binary (ELF64) or VM metadata */
     char key_hex[FCI_BLAKE3_HEX_LEN + 1];
     fci_digest_to_hex(&cold.cache_key, key_hex);
     char bin_rel[128];
     char bin_path[FCI_MAX_PATH];
-    (void)snprintf(bin_rel, sizeof(bin_rel), "bin/%s.elf", key_hex);
+    if (cold.used_vm) {
+        (void)snprintf(bin_rel, sizeof(bin_rel), "meta/%s.json", key_hex);
+    } else {
+        (void)snprintf(bin_rel, sizeof(bin_rel), "bin/%s.elf", key_hex);
+    }
     (void)fci_path_join(bin_path, sizeof(bin_path), cachedir, bin_rel);
 
     uint8_t *elf_raw = NULL;
     size_t   elf_len = 0U;
     fci_err_t ferr;
     HEF_CHECK(fci_read_file(bin_path, HEF_MAX_CONTAINER_BYTES, &elf_raw, &elf_len, &ferr) == FCI_OK,
-              "read cached native ELF");
+              "read cached artifact");
     elf_raw[elf_len - 1U] ^= 0xFFU;
-    HEF_CHECK(fci_write_file_atomic(bin_path, elf_raw, elf_len, 0700U, &ferr) == FCI_OK,
-              "write tampered cached ELF");
+    HEF_CHECK(fci_write_file_atomic(bin_path, elf_raw, elf_len, cold.used_vm ? 0644U : 0700U,
+                                    &ferr) == FCI_OK,
+              "write tampered cached artifact");
     free(elf_raw);
 
     /* Strict mode MUST refuse tampered cache entry */
@@ -655,6 +657,177 @@ static void test_runtime_e2e_cache_parity_and_traps(void) {
     (void)fci_remove_tree(tmpdir, NULL);
 }
 
+/* --------------------------------------------------------------------------
+ * 6. Canonical HLA VM Parity & Portable Desktop GUI ABI v1.1 Headless Tests
+ * -------------------------------------------------------------------------- */
+static void test_vm_parity_and_gui_headless(void) {
+    char tmpdir[FCI_MAX_PATH];
+    char cachedir[FCI_MAX_PATH];
+    char gui_hef[FCI_MAX_PATH];
+    char parity_hef[FCI_MAX_PATH];
+    char div0_hef[FCI_MAX_PATH];
+    make_temp_dir(tmpdir, "vm_gui");
+    (void)fci_path_join(cachedir, sizeof(cachedir), tmpdir, "cache");
+    (void)fci_path_join(gui_hef, sizeof(gui_hef), tmpdir, "gui_app.hef");
+    (void)fci_path_join(parity_hef, sizeof(parity_hef), tmpdir, "parity.hef");
+    (void)fci_path_join(div0_hef, sizeof(div0_hef), tmpdir, "vm_div0.hef");
+
+    hef_err_t err;
+    memset(&err, 0, sizeof(err));
+    hef_compile_opts_t copts;
+    memset(&copts, 0, sizeof(copts));
+    copts.enable_opt = true;
+    copts.app_id     = "io.seregonwar.hef.test.gui";
+
+    /* 6A. VM vs Default Backend Bit-Exact Parity (scalar + 4-wide IEEE-754 SIMD) */
+    static const char k_parity_src[] =
+        "#include \"hef/sdk.h\"\n"
+        "static int64_t fib(int64_t n) {\n"
+        "  int64_t a = 0; int64_t b = 1; int64_t i = 0;\n"
+        "  for (i = 0; i < n; i++) { int64_t c = a + b; a = b; b = c; }\n"
+        "  return a;\n"
+        "}\n"
+        "int main(void) {\n"
+        "  hef_mem_store_f32_bits(0, 0x3F800000U);\n"
+        "  hef_mem_store_f32_bits(1, 0x3FC00000U);\n"
+        "  hef_mem_store_f32_bits(2, 0x40000000U);\n"
+        "  hef_mem_store_f32_bits(3, 0x40200000U);\n"
+        "  hef_mem_store_f32_bits(4, 0x40000000U);\n"
+        "  hef_mem_store_f32_bits(5, 0x3F000000U);\n"
+        "  hef_mem_store_f32_bits(6, 0x3E800000U);\n"
+        "  hef_mem_store_f32_bits(7, 0x40800000U);\n"
+        "  hef_vec4_add_mem(2, 0, 1);\n"
+        "  hef_vec4_fma_mem(2, 0, 1);\n"
+        "  uint32_t d = hef_vec4_dot_mem(2, 1);\n"
+        "  hef_print_i64(fib(30));\n"
+        "  hef_print_u64((uint64_t)d);\n"
+        "  return 0;\n"
+        "}\n";
+
+    hef_hla_prog_t prog;
+    HEF_CHECK(hef_compile_c_source(k_parity_src, sizeof(k_parity_src) - 1U, &copts, &prog, NULL,
+                                   &err) == HEF_OK,
+              "compile VM parity test");
+    HEF_CHECK(hef_container_write_file(parity_hef, &prog, NULL, "sandbox-default", NULL, &err) ==
+                  HEF_OK,
+              "write parity.hef");
+    hef_hla_prog_free(&prog);
+
+    hef_run_opts_t ro_def;
+    memset(&ro_def, 0, sizeof(ro_def));
+    ro_def.cache_dir      = cachedir;
+    ro_def.capture_output = true;
+
+    hef_run_opts_t ro_vm = ro_def;
+    ro_vm.force_vm       = true;
+
+    hef_run_result_t r_def, r_vm;
+    HEF_CHECK(hef_runtime_run_file(parity_hef, &ro_def, &r_def, &err) == HEF_OK,
+              "run parity.hef default");
+    HEF_CHECK(hef_runtime_run_file(parity_hef, &ro_vm, &r_vm, &err) == HEF_OK,
+              "run parity.hef via VM");
+    HEF_CHECK(r_vm.used_vm && r_vm.exit_code == 0 && r_def.exit_code == 0,
+              "VM parity exit 0");
+    HEF_CHECK(r_def.stdout_buf != NULL && r_vm.stdout_buf != NULL &&
+              r_def.stdout_len == r_vm.stdout_len &&
+              memcmp(r_def.stdout_buf, r_vm.stdout_buf, r_def.stdout_len) == 0,
+              "Canonical HLA VM stdout must match native ELF64 bit-for-bit");
+    hef_run_result_free(&r_def);
+    hef_run_result_free(&r_vm);
+
+    /* 6B. VM Division-by-Zero deterministic trap == 136 */
+    static const char k_vm_div0[] =
+        "#include \"hef/sdk.h\"\n"
+        "int main(void) {\n"
+        "  int64_t x = 42;\n"
+        "  int64_t y = 0;\n"
+        "  return (int)(x / y);\n"
+        "}\n";
+    HEF_CHECK(hef_compile_c_source(k_vm_div0, sizeof(k_vm_div0) - 1U, &copts, &prog, NULL, &err) ==
+                  HEF_OK,
+              "compile VM div0");
+    HEF_CHECK(hef_container_write_file(div0_hef, &prog, NULL, "sandbox-default", NULL, &err) ==
+                  HEF_OK,
+              "write vm_div0.hef");
+    hef_hla_prog_free(&prog);
+
+    hef_run_result_t r_div0;
+    HEF_CHECK(hef_runtime_run_file(div0_hef, &ro_vm, &r_div0, &err) == HEF_OK, "run vm_div0.hef");
+    HEF_CHECK(r_div0.used_vm && r_div0.exit_code == HEF_TRAP_DIV_ZERO,
+              "VM div0 must trap with HEF_TRAP_DIV_ZERO (136)");
+    hef_run_result_free(&r_div0);
+
+    /* 6C. Portable GUI App (SDK ABI v1.1) -> HEF_CAP_UI + Headless Framebuffer Determinism */
+    static const char k_gui_src[] =
+        "#include \"hef/sdk.h\"\n"
+        "int main(void) {\n"
+        "  int64_t cores = hef_host_info(3);\n"
+        "  if (hef_ui_open(\"HEF Headless GUI Test\", 480, 320) == 0) return 1;\n"
+        "  int64_t frame = 0;\n"
+        "  for (;;) {\n"
+        "    int64_t ev = hef_ui_poll();\n"
+        "    if ((ev & 1) == 0) break;\n"
+        "    uint64_t mp = (uint64_t)hef_ui_mouse_packed();\n"
+        "    int64_t mx = (int64_t)(mp & 0xFFFFULL);\n"
+        "    hef_ui_clear(0x0D1117);\n"
+        "    hef_ui_rect(20, 20, 440, 280, 0x1E293B, 520);\n"
+        "    hef_ui_circle(120 + frame * 12, 160, 42, 0x38BDF8, 1);\n"
+        "    hef_ui_line(40, 260, 440, 260, 0x34D399, 3);\n"
+        "    hef_ui_text(40, 40, \"HEF GUI HEADLESS OK\", 0xF8FAFC, 2);\n"
+        "    hef_ui_text_i64(40, 80, cores + mx, 0xFBBF24, 2, 10);\n"
+        "    hef_ui_text_host(40, 110, 0, 0x38BDF8, 1);\n"
+        "    hef_ui_present(60);\n"
+        "    frame++;\n"
+        "  }\n"
+        "  hef_ui_close();\n"
+        "  hef_print_str(\"GUI_OK\\n\");\n"
+        "  return 0;\n"
+        "}\n";
+
+    HEF_CHECK(hef_compile_c_source(k_gui_src, sizeof(k_gui_src) - 1U, &copts, &prog, NULL, &err) ==
+                  HEF_OK,
+              "compile portable GUI app");
+    HEF_CHECK(hef_container_write_file(gui_hef, &prog, NULL, "sandbox-default", NULL, &err) ==
+                  HEF_OK,
+              "write gui_app.hef");
+    hef_hla_prog_free(&prog);
+
+    /* Inspect container and verify HEF_CAP_UI mandatory capability bit is set */
+    hef_container_t gcont;
+    HEF_CHECK(hef_container_read_file(gui_hef, &gcont, NULL, &err) == HEF_OK, "read gui_app.hef");
+    HEF_CHECK((gcont.fpm.mandatory_caps & HEF_CAP_UI) != 0ULL,
+              "GUI container must automatically advertise HEF_CAP_UI in FPM");
+    hef_container_free(&gcont);
+
+    hef_run_opts_t ro_gui;
+    memset(&ro_gui, 0, sizeof(ro_gui));
+    ro_gui.cache_dir       = cachedir;
+    ro_gui.capture_output  = true;
+    ro_gui.headless_frames = 4U;
+
+    hef_run_result_t g1, g2;
+    HEF_CHECK(hef_runtime_run_file(gui_hef, &ro_gui, &g1, &err) == HEF_OK,
+              "run gui_app.hef cold headless");
+    HEF_CHECK(g1.exit_code == 0 && g1.used_vm && g1.ui_used, "gui_app ran on VM with UI");
+    HEF_CHECK(!g1.cache_hit, "first GUI run is cold");
+    HEF_CHECK(g1.ui_frames_rendered == 4U, "rendered exact 4 headless frames");
+    HEF_CHECK(g1.ui_non_black_pixels > 20000ULL, "framebuffer contains non-black rendered GUI");
+    HEF_CHECK(g1.stdout_buf != NULL && strcmp(g1.stdout_buf, "GUI_OK\n") == 0,
+              "gui_app stdout matches");
+
+    HEF_CHECK(hef_runtime_run_file(gui_hef, &ro_gui, &g2, &err) == HEF_OK,
+              "run gui_app.hef warm headless");
+    HEF_CHECK(g2.exit_code == 0 && g2.used_vm && g2.ui_used && g2.cache_hit,
+              "second GUI run hits FastCi CAS warm cache");
+    HEF_CHECK(g2.ui_frames_rendered == 4U, "warm run renders 4 frames");
+    HEF_CHECK(fci_digest_eq(&g1.ui_frame_digest, &g2.ui_frame_digest),
+              "headless framebuffer BLAKE3 digest is deterministic across runs");
+
+    hef_run_result_free(&g1);
+    hef_run_result_free(&g2);
+    (void)fci_remove_tree(tmpdir, NULL);
+}
+
 int main(void) {
     (void)printf("HEF Test Suite %s (ISA: %s, Fil-C: %s, SaRCAsm: %s)\n",
                  HEF_VERSION_STRING,
@@ -667,6 +840,7 @@ int main(void) {
     HEF_RUN_TEST(test_container_fpm_and_self_roundtrip);
     HEF_RUN_TEST(test_wx_elf64_both_architectures);
     HEF_RUN_TEST(test_runtime_e2e_cache_parity_and_traps);
+    HEF_RUN_TEST(test_vm_parity_and_gui_headless);
 
     (void)printf("\nSummary: %u tests run, %u failed\n", g_tests_run, g_tests_failed);
     return (g_tests_failed == 0U) ? 0 : 1;

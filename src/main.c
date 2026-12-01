@@ -28,8 +28,9 @@ static void print_usage(void) {
         "  hef version\n"
         "  hef compile <input.c|input.hla> -o <out.hef> [--app-id ID] [--resources PATH]\n"
         "              [--policy P] [--no-opt]\n"
-        "  hef run <file.hef|file.self> [--cache-dir DIR] [--profile simd|scalar]\n"
-        "          [--no-cache] [--strict-cache] [--emit-native PATH] [--json] [--report PATH]\n"
+        "  hef run <file.hef|file.self> [--cache-dir DIR] [--profile simd|scalar] [--vm]\n"
+        "          [--headless-frames N] [--no-cache] [--strict-cache] [--emit-native PATH]\n"
+        "          [--json] [--report PATH]\n"
         "  hef inspect <file.hef|file.self> [--json]\n"
         "  hef verify <file.hef|file.self>\n"
         "  hef wrap <in.hef> -o <out.self> [--policy P]\n"
@@ -130,6 +131,15 @@ static int cmd_run(int argc, char **argv) {
             opts.disable_cache = true;
         } else if (strcmp(argv[i], "--strict-cache") == 0) {
             opts.strict_cache = true;
+        } else if (strcmp(argv[i], "--vm") == 0) {
+            opts.force_vm = true;
+        } else if (strcmp(argv[i], "--headless-frames") == 0 && i + 1 < argc) {
+            long n = strtol(argv[++i], NULL, 10);
+            if (n <= 0 || n > 100000L) {
+                fprintf(stderr, "hef run: invalid --headless-frames value\n");
+                return 2;
+            }
+            opts.headless_frames = (uint32_t)n;
         } else if (strcmp(argv[i], "--emit-native") == 0 && i + 1 < argc) {
             opts.emit_native_path = argv[++i];
         } else if (strcmp(argv[i], "--report") == 0 && i + 1 < argc) {

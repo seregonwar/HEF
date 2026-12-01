@@ -218,7 +218,7 @@ hef_status_t hef_hla_verify(const hef_hla_prog_t *prog, bool require_canonical, 
                 break;
 
             case HLA_OP_HOSTCALL:
-                if (in->imm < (int64_t)HEF_SDK_WRITE || in->imm > (int64_t)HEF_SDK_MEM_SIZE) {
+                if (!hef_sdk_call_is_valid(in->imm)) {
                     hef_err_set(err, HEF_ERR_VERIFY, "%s[%u]: unknown hostcall %lld",
                                 fn->name, pc, (long long)in->imm);
                     return HEF_ERR_VERIFY;

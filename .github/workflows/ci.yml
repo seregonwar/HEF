@@ -181,10 +181,29 @@ jobs:
           ./build-filc/hef run artifacts-out/classic_superset.hef --cache-dir "$CACHE_DIR" \
             > artifacts-out/classic_superset.out
 
+          # Portable Desktop GUI Showcase (compiled once on x86_64, run on Linux/macOS/Windows)
+          ./build-filc/hef compile examples/hef_showcase.c \
+            -o artifacts-out/hef-showcase.hef \
+            --app-id io.seregonwar.hef.showcase
+          ./build-filc/hef wrap artifacts-out/hef-showcase.hef \
+            -o artifacts-out/hef-showcase.self \
+            --policy desktop-sandbox
+          ./build-filc/hef verify artifacts-out/hef-showcase.hef
+          ./build-filc/hef verify artifacts-out/hef-showcase.self
+          ./build-filc/hef run artifacts-out/hef-showcase.hef \
+            --cache-dir "$CACHE_DIR" \
+            --headless-frames 5 \
+            --report artifacts-out/showcase_linux.json > artifacts-out/showcase_bench.out
+          grep -q "HEF_SHOWCASE_BENCH" artifacts-out/showcase_bench.out
+          grep -Eq '"ui_used"[[:space:]]*:[[:space:]]*true' artifacts-out/showcase_linux.json
+          grep -Eq '"ui_frames_rendered"[[:space:]]*:[[:space:]]*5' artifacts-out/showcase_linux.json
+          ./build-filc/hef-launcher --headless-frames 3 artifacts-out/hef-showcase.hef
+          ./build-filc/hef-launcher --inspect --headless-frames 3 artifacts-out/hef-showcase.hef
+
           ./build-filc/hef cache stats --cache-dir "$CACHE_DIR"
           ./build-filc/hef bench artifacts-out/fib_checksum.hef --iters 5
 
-      - name: Upload x86_64-compiled portable .hef/.self artifacts for cross-arch milestone
+      - name: Upload x86_64-compiled portable .hef/.self artifacts for cross-arch & cross-OS milestone
         if: matrix.arch == 'x86_64'
         uses: actions/upload-artifact@v4
         with:
@@ -194,9 +213,12 @@ jobs:
             artifacts-out/fib_checksum.self
             artifacts-out/simd_dot.hef
             artifacts-out/classic_superset.hef
+            artifacts-out/hef-showcase.hef
+            artifacts-out/hef-showcase.self
             artifacts-out/fib_native.out
             artifacts-out/simd_native.out
             artifacts-out/classic_superset.out
+            artifacts-out/showcase_bench.out
 
   cross-arch-milestone:
     name: Cross-Arch Milestone (Compile x86_64 -> Run ARM64 Fil-C)
@@ -354,6 +376,11 @@ jobs:
           verify-inputs: sample
           cache-key-prefix: fastci-native-${{ matrix.arch }}-${{ matrix.cc }}-${{ matrix.mode }}
 
+      - name: Install X11 desktop development headers
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq libx11-dev
+
       - name: Configure & Build (FastCi accelerated)
         run: |
           set -euo pipefail
@@ -395,6 +422,19 @@ jobs:
 
           ./build-native/hef bench .hef-pipeline/fib_checksum.hef --iters 5
 
+          # Compile & verify portable GUI showcase + Linux desktop launcher + installers
+          ./build-native/hef compile examples/hef_showcase.c -o /tmp/hef-showcase.hef \
+            --app-id io.seregonwar.hef.showcase
+          ./build-native/hef-launcher --headless-frames 3 /tmp/hef-showcase.hef
+          ./build-native/hef-launcher --inspect --headless-frames 3 /tmp/hef-showcase.hef
+          if [ "${{ matrix.mode }}" = "release" ]; then
+            DEB_ARCH="amd64"
+            if [ "${{ matrix.arch }}" = "aarch64" ]; then DEB_ARCH="arm64"; fi
+            bash installer/linux/build_linux_installers.sh 0.1.0 "$DEB_ARCH" build-native /tmp/hef-showcase.hef dist-linux
+            dpkg-deb --info "dist-linux/hef-desktop_0.1.0_${DEB_ARCH}.deb"
+            test -x "dist-linux/hef-desktop-0.1.0-linux-${DEB_ARCH}.sh"
+          fi
+
       - name: Run Clang libFuzzer smoke suite (3 targets x 3s, FastCi accelerated)
         if: matrix.cc == 'clang' && matrix.arch == 'x86_64'
         run: |
@@ -412,3 +452,140 @@ jobs:
             echo "=== libFuzzer smoke: ${tgt} ==="
             "./build-fuzz/${tgt}" -max_total_time=3 -print_final_stats=1
           done
+
+  desktop-macos:
+    name: Desktop macOS ARM64 (Cocoa + .pkg/.dmg + Cross-OS Showcase)
+    needs: filc-linux
+    runs-on: macos-15
+    steps:
+      - name: Checkout repository (SHA-256 Git)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          git init --object-format=sha256 .
+          git remote add origin "https://x-access-token:${GH_TOKEN}@github.com/${{ github.repository }}.git"
+          git fetch --depth=1 origin "${{ github.sha }}" || git fetch --depth=1 origin "${{ github.ref }}"
+          git checkout --detach FETCH_HEAD
+          git remote set-url origin "https://github.com/${{ github.repository }}.git"
+
+      - name: Configure & Build HEF + Native Cocoa Launcher
+        run: |
+          set -euo pipefail
+          cmake -S . -B build-macos \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DHEF_DESKTOP=ON \
+            -DHEF_TESTS=ON
+          cmake --build build-macos -j "$(sysctl -n hw.ncpu)"
+
+      - name: Run full HEF test suite on macOS ARM64
+        run: |
+          set -euo pipefail
+          ./build-macos/hef version
+          ctest --test-dir build-macos --output-on-failure
+
+      - name: Download Linux-compiled hef-showcase.hef & verify Cross-OS parity on macOS
+        uses: actions/download-artifact@v4
+        with:
+          name: hef-x86_64-portable
+          path: x86_64-artifacts
+
+      - name: Execute Linux-compiled hef-showcase.hef on macOS & build .pkg/.dmg installers
+        run: |
+          set -euo pipefail
+          ./build-macos/hef verify x86_64-artifacts/hef-showcase.hef
+          ./build-macos/hef run x86_64-artifacts/hef-showcase.hef \
+            --headless-frames 5 \
+            --report showcase_macos.json > showcase_macos.out
+          diff -u x86_64-artifacts/showcase_bench.out showcase_macos.out
+          grep -Eq '"ui_used"[[:space:]]*:[[:space:]]*true' showcase_macos.json
+          grep -Eq '"ui_frames_rendered"[[:space:]]*:[[:space:]]*5' showcase_macos.json
+
+          ./build-macos/hef-launcher --headless-frames 3 x86_64-artifacts/hef-showcase.hef
+          ./build-macos/hef-launcher --inspect --headless-frames 3 x86_64-artifacts/hef-showcase.hef
+
+          bash installer/macos/build_macos_installer.sh 0.1.0 arm64 build-macos x86_64-artifacts/hef-showcase.hef dist-macos
+          test -s dist-macos/HEF-Desktop-0.1.0-macos-arm64.pkg
+          test -s dist-macos/HEF-Desktop-0.1.0-macos-arm64.dmg
+
+  desktop-windows:
+    name: Desktop Windows x64 (MSVC + Win32 + NSIS + Cross-OS Showcase)
+    needs: filc-linux
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository (SHA-256 Git)
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          git init --object-format=sha256 .
+          git remote add origin "https://x-access-token:$($env:GH_TOKEN)@github.com/${{ github.repository }}.git"
+          git fetch --depth=1 origin "${{ github.sha }}"
+          if ($LASTEXITCODE -ne 0) { git fetch --depth=1 origin "${{ github.ref }}" }
+          git checkout --detach FETCH_HEAD
+          git remote set-url origin "https://github.com/${{ github.repository }}.git"
+
+      - name: Configure & Build HEF + Native Win32 Launcher (MSVC /W4 /WX)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          cmake -S . -B build-win -A x64 -DHEF_DESKTOP=ON -DHEF_TESTS=ON
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cmake --build build-win --config Release --parallel
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Run full HEF test suite on Windows x64
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          .\build-win\Release\hef.exe version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          ctest --test-dir build-win -C Release --output-on-failure
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Download Linux-compiled hef-showcase.hef & verify Cross-OS parity on Windows
+        uses: actions/download-artifact@v4
+        with:
+          name: hef-x86_64-portable
+          path: x86_64-artifacts
+
+      - name: Execute Linux-compiled hef-showcase.hef on Windows & build NSIS setup.exe
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          .\build-win\Release\hef.exe verify x86_64-artifacts\hef-showcase.hef
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          .\build-win\Release\hef.exe run x86_64-artifacts\hef-showcase.hef --headless-frames 5 --report showcase_win.json | Out-File -Encoding ascii showcase_win.out
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $refTxt = (Get-Content -Raw x86_64-artifacts\showcase_bench.out).Replace("`r`n", "`n").Trim()
+          $winTxt = (Get-Content -Raw showcase_win.out).Replace("`r`n", "`n").Trim()
+          if ($refTxt -ne $winTxt) {
+            Write-Error "Cross-OS showcase benchmark mismatch!`nLinux:`n$refTxt`nWindows:`n$winTxt"
+            exit 1
+          }
+          $rep = Get-Content -Raw showcase_win.json
+          if ($rep -notmatch '"ui_used"\s*:\s*true' -or $rep -notmatch '"ui_frames_rendered"\s*:\s*5') {
+            Write-Error "Unexpected showcase_win.json: $rep"
+            exit 1
+          }
+
+          $p1 = Start-Process -FilePath ".\build-win\Release\hef-launcher.exe" -ArgumentList @("--headless-frames", "3", "x86_64-artifacts\hef-showcase.hef") -Wait -PassThru
+          if ($p1.ExitCode -ne 0) { exit $p1.ExitCode }
+          $p2 = Start-Process -FilePath ".\build-win\Release\hef-launcher.exe" -ArgumentList @("--inspect", "--headless-frames", "3", "x86_64-artifacts\hef-showcase.hef") -Wait -PassThru
+          if ($p2.ExitCode -ne 0) { exit $p2.ExitCode }
+
+          # Stage icons + binaries + showcase and build NSIS installer
+          New-Item -ItemType Directory -Force -Path stage-win, dist-win | Out-Null
+          python scripts/gen_icons.py --out-dir stage-win
+          Copy-Item build-win\Release\hef-launcher.exe stage-win\hef-launcher.exe
+          Copy-Item build-win\Release\hef.exe stage-win\hef.exe
+          Copy-Item x86_64-artifacts\hef-showcase.hef stage-win\hef-showcase.hef
+
+          $makensis = (Get-Command makensis -ErrorAction SilentlyContinue).Source
+          if (-not $makensis) { $makensis = "C:\Program Files (x86)\NSIS\makensis.exe" }
+          & $makensis /DHEF_VERSION=0.1.0 /DHEF_STAGE_DIR="$PWD\stage-win" /DHEF_OUT_FILE="$PWD\dist-win\HEF-Desktop-0.1.0-windows-x64-setup.exe" installer\windows\hef-desktop.nsi
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Get-Item dist-win\HEF-Desktop-0.1.0-windows-x64-setup.exe

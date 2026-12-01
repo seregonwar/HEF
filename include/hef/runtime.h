@@ -8,6 +8,7 @@
 #include "hef/backend.h"
 #include "hef/format.h"
 #include "hef/types.h"
+#include "hef/ui.h"
 
 typedef struct {
     fci_cas_t cas;
@@ -33,17 +34,24 @@ typedef struct {
     bool              disable_cache;     /* Force translation without reading/writing cache */
     bool              strict_cache;      /* Fail with HEF_ERR_CACHE_TAMPER instead of healing */
     bool              capture_output;    /* Capture child stdout/stderr in result */
+    bool              force_vm;          /* Force Canonical HLA VM execution even on Linux CLI */
+    uint32_t          headless_frames;   /* If >0, run GUI via deterministic headless backend */
+    hef_ui_backend_t *ui_backend;        /* Optional custom UI backend override */
     const char       *emit_native_path;  /* Optional: also write materialized ELF64 to path */
-    uint64_t          timeout_ms;        /* 0 = default 30s */
+    uint64_t          timeout_ms;        /* 0 = default 30s (unlimited for interactive UI) */
 } hef_run_opts_t;
 
 typedef struct {
     bool         cache_hit;
     bool         cache_healed;
+    bool         used_vm;
+    bool         ui_used;
     int          exit_code;
     uint32_t     translated_insts;   /* 0 on warm cache hit! */
     uint32_t     native_code_bytes;
     uint32_t     native_elf_bytes;
+    uint64_t     ui_frames_rendered;
+    uint64_t     ui_non_black_pixels;
     uint64_t     load_verify_ns;
     uint64_t     cache_lookup_ns;
     uint64_t     translate_ns;       /* 0 on warm cache hit! */
@@ -53,6 +61,7 @@ typedef struct {
     fci_digest_t hef_digest;
     fci_digest_t cache_key;
     fci_digest_t native_digest;
+    fci_digest_t ui_frame_digest;
     char        *stdout_buf;
     size_t       stdout_len;
     char        *stderr_buf;
@@ -80,6 +89,19 @@ hef_status_t hef_cache_store(const hef_cache_t *cache,
                              const hef_native_artifact_t *art,
                              char *out_exec_path, size_t out_exec_cap,
                              hef_err_t *err);
+hef_status_t hef_cache_vm_lookup(const hef_cache_t *cache,
+                                 const fci_digest_t *cache_key,
+                                 fci_digest_t *out_code_digest,
+                                 uint32_t *out_code_bytes,
+                                 bool *out_hit,
+                                 hef_err_t *err);
+hef_status_t hef_cache_vm_store(const hef_cache_t *cache,
+                                const fci_digest_t *cache_key,
+                                const fci_digest_t *hef_digest,
+                                const uint8_t *code_bytes, size_t code_len,
+                                uint32_t inst_count,
+                                fci_digest_t *out_code_digest,
+                                hef_err_t *err);
 hef_status_t hef_cache_stats(const hef_cache_t *cache, fci_cas_stats_t *out, hef_err_t *err);
 hef_status_t hef_cache_gc(const hef_cache_t *cache, uint64_t max_bytes,
                           fci_cas_stats_t *out, hef_err_t *err);

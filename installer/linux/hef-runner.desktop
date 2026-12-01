@@ -1,0 +1,16 @@
+[Desktop Entry]
+Type=Application
+Name=HEF Runner
+GenericName=HEF Portable Executable Runtime
+Comment=Run and inspect Heterogeneous Executable Format (.hef / .self) applications
+Exec=hef-launcher %f
+Icon=hef-executable
+Terminal=false
+Categories=System;Utility;Development;
+MimeType=application/x-hef-executable;application/x-hef-self;
+StartupNotify=true
+Actions=Inspect;
+
+[Desktop Action Inspect]
+Name=Inspect HEF Container
+Exec=hef-launcher --inspect %f

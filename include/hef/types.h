@@ -5,6 +5,7 @@
 #define HEF_TYPES_H
 
 #include "fastci/hash.h"
+#include "fastci/os.h"
 #include "fastci/types.h"
 
 #include <stdarg.h>
@@ -103,6 +104,7 @@ typedef enum {
 #define HEF_CAP_MEMORY       (1ULL << 3)
 #define HEF_CAP_FENCE        (1ULL << 4)
 #define HEF_CAP_HOSTCALL     (1ULL << 5)
+#define HEF_CAP_UI           (1ULL << 6)
 
 /* Optional hardware ISA acceleration bits */
 #define HEF_HW_FEAT_NONE     0ULL
@@ -177,6 +179,20 @@ static inline hef_isa_t hef_host_isa(void) {
 
 static inline const char *hef_profile_name(hef_opt_profile_t p) {
     return (p == HEF_PROFILE_SCALAR) ? "scalar" : "simd";
+}
+
+static inline const char *hef_temp_dir(void) {
+    const char *t = fci_getenv("TMPDIR");
+    if (t != NULL && t[0] != '\0') return t;
+    t = fci_getenv("TEMP");
+    if (t != NULL && t[0] != '\0') return t;
+    t = fci_getenv("TMP");
+    if (t != NULL && t[0] != '\0') return t;
+#if defined(_WIN32)
+    return ".";
+#else
+    return "/tmp";
+#endif
 }
 
 /* Alignment-safe little-endian helpers complementing fastci/types.h */
